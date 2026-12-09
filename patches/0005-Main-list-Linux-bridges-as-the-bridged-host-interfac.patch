@@ -1,0 +1,181 @@
+From 52759d915cab95dcef86c5dce2ce5491ed8c5faf Mon Sep 17 00:00:00 2001
+From: virtualbox-kvm-automation <virtualbox-kvm@localhost>
+Date: Tue, 8 Dec 2026 10:57:08 +0800
+Subject: [PATCH 5/9] Main: list Linux bridges as the bridged host interfaces
+
+Without VBoxNetFlt the Bridged attachment connects a VM to a Linux host
+bridge, not to a physical interface, so NetIfList now types only bridge
+devices (/sys/class/net/<name>/bridge) as HostNetworkInterfaceType_Bridged.
+Other Ethernet interfaces are reported as Invalid and thus no longer
+offered as bridged candidates by the GUI or OVF import.  "vboxbrN"
+bridges sort first in ascending order so they become the default choice.
+
+"VBoxManage list bridgedifs" printed every host interface on builds
+without VBoxNetFlt; it now filters by interface type whenever the type
+API exists, which yields the same list as before on such upstream builds
+and only the bridges on this one.
+
+Host::getNetworkInterfaces is compiled on Linux without VBoxNetFlt so the
+list is available in driverless builds.
+---
+ .../Frontends/VBoxManage/VBoxManageList.cpp   |  4 +-
+ src/VBox/Main/src-server/HostImpl.cpp         |  4 +-
+ .../Main/src-server/linux/NetIf-linux.cpp     | 76 ++++++++++++++++++-
+ 3 files changed, 78 insertions(+), 6 deletions(-)
+
+diff --git a/src/VBox/Frontends/VBoxManage/VBoxManageList.cpp b/src/VBox/Frontends/VBoxManage/VBoxManageList.cpp
+index fcd9ed75..018fea4f 100644
+--- a/src/VBox/Frontends/VBoxManage/VBoxManageList.cpp
++++ b/src/VBox/Frontends/VBoxManage/VBoxManageList.cpp
+@@ -140,7 +140,9 @@ static HRESULT listNetworkInterfaces(const ComPtr<IVirtualBox> pVirtualBox,
+     ComPtr<IHost> host;
+     CHECK_ERROR(pVirtualBox, COMGETTER(Host)(host.asOutParam()));
+     com::SafeIfaceArray<IHostNetworkInterface> hostNetworkInterfaces;
+-#if defined(VBOX_WITH_NETFLT)
++#if defined(VBOX_WITH_NETFLT) || defined(VBOX_WITH_HOSTNETIF_API)
++    /* Filter by interface type whenever the type API exists.  Without VBoxNetFlt
++       the Bridged type covers the host bridges only (see NetIfList). */
+     if (fIsBridged)
+         CHECK_ERROR(host, FindHostNetworkInterfacesOfType(HostNetworkInterfaceType_Bridged,
+                                                           ComSafeArrayAsOutParam(hostNetworkInterfaces)));
+diff --git a/src/VBox/Main/src-server/HostImpl.cpp b/src/VBox/Main/src-server/HostImpl.cpp
+index 255be110..6e891e8c 100644
+--- a/src/VBox/Main/src-server/HostImpl.cpp
++++ b/src/VBox/Main/src-server/HostImpl.cpp
+@@ -878,7 +878,9 @@ HRESULT Host::i_updatePersistentConfigForHostOnlyAdapters(void)
+  */
+ HRESULT Host::getNetworkInterfaces(std::vector<ComPtr<IHostNetworkInterface> > &aNetworkInterfaces)
+ {
+-#if defined(RT_OS_WINDOWS) || defined(VBOX_WITH_NETFLT) /*|| defined(RT_OS_OS2)*/
++/* Linux: the host interface list is also needed without VBoxNetFlt, as it
++ * provides the bridge candidates for the Bridged attachment (HostBridge). */
++#if defined(RT_OS_WINDOWS) || defined(VBOX_WITH_NETFLT) || defined(RT_OS_LINUX) /*|| defined(RT_OS_OS2)*/
+ # ifdef VBOX_WITH_HOSTNETIF_API
+     HRESULT hrc = i_updateNetIfList();
+     if (FAILED(hrc))
+diff --git a/src/VBox/Main/src-server/linux/NetIf-linux.cpp b/src/VBox/Main/src-server/linux/NetIf-linux.cpp
+index 15b786db..39ce4e4d 100644
+--- a/src/VBox/Main/src-server/linux/NetIf-linux.cpp
++++ b/src/VBox/Main/src-server/linux/NetIf-linux.cpp
+@@ -35,7 +35,9 @@
+ #include <iprt/linux/sysfs.h>
+ #include <iprt/file.h>
+ #include <iprt/errcore.h>
++#include <algorithm>
+ #include <list>
++#include <vector>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <linux/wireless.h>
+@@ -275,6 +277,62 @@ static int getInterfaceInfo(int iSocket, const char *pszName, PNETIFINFO pInfo)
+     return VINF_SUCCESS;
+ }
+ 
++/**
++ * Checks whether an interface is a Linux bridge.  The kernel exposes the
++ * "bridge" attribute directory only for bridge devices
++ * (/sys/class/net/<name>/bridge), so this needs no privileges.
++ */
++static bool isLinuxBridge(const char *pszName)
++{
++    return RTLinuxSysFsExists("class/net/%s/bridge", pszName);
++}
++
++/**
++ * Sort rank for NetIfList: bridges named "vboxbr<N>" come first in ascending
++ * order of N, everything else keeps its enumeration order.
++ *
++ * @returns true if the name is a "vboxbr<N>" bridge, false if not.
++ * @param   pszName      Interface name.
++ * @param   puRank       Where to store N on return.
++ */
++static bool netIfVboxBrRank(const char *pszName, uint32_t *puRank)
++{
++    static const char s_szPrefix[] = "vboxbr";
++    if (RTStrNCmp(pszName, s_szPrefix, sizeof(s_szPrefix) - 1) != 0)
++        return false;
++    char const *pch = pszName + sizeof(s_szPrefix) - 1;
++    if (*pch == '\0' || (*pch == '0' && pch[1] != '\0'))
++        return false;
++    uint32_t uRank = 0;
++    for (; *pch; pch++)
++    {
++        if (*pch < '0' || *pch > '9')
++            return false;
++        uRank = uRank * 10 + (uint32_t)(*pch - '0');
++        if (uRank > 1000000)
++            return false;
++    }
++    *puRank = uRank;
++    return true;
++}
++
++/**
++ * Ordering for NetIfList: "vboxbr<N>" bridges first in ascending order of N,
++ * all other interfaces keep their enumeration order (stable sort).
++ */
++typedef std::pair<com::Utf8Str, ComObjPtr<HostNetworkInterface> > NETIFLISTENTRY;
++
++static bool netIfListOrder(const NETIFLISTENTRY &rLeft, const NETIFLISTENTRY &rRight)
++{
++    uint32_t uLeft;
++    uint32_t uRight;
++    bool const fLeft  = netIfVboxBrRank(rLeft.first.c_str(), &uLeft);
++    bool const fRight = netIfVboxBrRank(rRight.first.c_str(), &uRight);
++    if (fLeft != fRight)
++        return fLeft;
++    return fLeft && uLeft < uRight;
++}
++
+ int NetIfList(std::list <ComObjPtr<HostNetworkInterface> > &list)
+ {
+     char szDefaultIface[256];
+@@ -284,6 +342,7 @@ int NetIfList(std::list <ComObjPtr<HostNetworkInterface> > &list)
+         Log(("NetIfList: Failed to find default interface.\n"));
+         szDefaultIface[0] = '\0';
+     }
++    std::vector<NETIFLISTENTRY> entries;
+     int sock = socket(AF_INET, SOCK_DGRAM, 0);
+     if (sock >= 0)
+     {
+@@ -310,17 +369,21 @@ int NetIfList(std::list <ComObjPtr<HostNetworkInterface> > &list)
+                     IfObj.createObject();
+ 
+                     HostNetworkInterfaceType_T enmType;
+-                    if (strncmp(pszName, RT_STR_TUPLE("vboxnet")))
++                    if (strncmp(pszName, RT_STR_TUPLE("vboxnet")) == 0)
++                        enmType = HostNetworkInterfaceType_HostOnly;
++                    else if (isLinuxBridge(pszName))
+                         enmType = HostNetworkInterfaceType_Bridged;
+                     else
+-                        enmType = HostNetworkInterfaceType_HostOnly;
++                        /* Neither bridgeable nor host-only in this driverless build:
++                           Bridged adapters attach to host bridges, not to NICs. */
++                        enmType = HostNetworkInterfaceType_Invalid;
+ 
+                     if (SUCCEEDED(IfObj->init(pszName, enmType, &Info)))
+                     {
+                         if (strcmp(pszName, szDefaultIface) == 0)
+-                            list.push_front(IfObj);
++                            entries.insert(entries.begin(), NETIFLISTENTRY(com::Utf8Str(pszName), IfObj));
+                         else
+-                            list.push_back(IfObj);
++                            entries.push_back(NETIFLISTENTRY(com::Utf8Str(pszName), IfObj));
+                     }
+                 }
+ 
+@@ -332,6 +395,11 @@ int NetIfList(std::list <ComObjPtr<HostNetworkInterface> > &list)
+     else
+         vrc = VERR_INTERNAL_ERROR;
+ 
++    /* Put the VirtualBox-managed "vboxbrN" bridges in front of everything else. */
++    std::stable_sort(entries.begin(), entries.end(), netIfListOrder);
++    for (size_t i = 0; i < entries.size(); i++)
++        list.push_back(entries[i].second);
++
+     return vrc;
+ }
+ 
+-- 
+2.56.1
+

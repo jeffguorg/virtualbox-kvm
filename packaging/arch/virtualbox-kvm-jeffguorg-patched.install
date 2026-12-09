@@ -1,0 +1,32 @@
+#!/bin/bash
+
+post_install() {
+  cat <<'EOF'
+==> virtualbox-kvm-jeffguorg-patched installed.
+
+This build is driverless: it uses Linux KVM (/dev/kvm) and needs no
+VirtualBox kernel modules. There is nothing to modprobe and no service
+to enable.
+
+Bridged networking:
+
+  The "Bridged Adapter" attaches a VM to an existing Linux bridge on the
+  host (br0, vboxbr0, ...). Create the bridge with your network manager
+  first; the source repository's bridging/ directory has the recipes for
+  NetworkManager, systemd-networkd, NixOS and plain ip commands.
+
+    VBoxManage list bridgedifs                   # shows the host's bridges
+    VBoxManage modifyvm <vm> --nic1 bridged --bridgeadapter1 br0
+
+Notes:
+  - Your user must be able to access /dev/kvm (usually via the 'kvm' group).
+  - On Intel Tiger Lake and newer hosts, add 'split_lock_detect=off' to the
+    kernel command line if guests appear to hang.
+  - VBoxNetBrCtl is installed setuid root; it only manipulates 'vboxtap*'
+    interfaces and never creates or reconfigures bridges.
+EOF
+}
+
+post_upgrade() {
+  post_install
+}

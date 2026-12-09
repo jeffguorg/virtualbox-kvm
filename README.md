@@ -39,13 +39,52 @@ virtualisation.virtualbox.host = {
 };
 ```
 
+
+### Arch Linux package (this fork)
+
+This fork makes the Bridged adapter work without VirtualBox kernel modules by
+attaching VMs to Linux host bridges, on top of the cyberus KVM patch, plus Arch
+packaging. `packaging/arch/PKGBUILD` defines the package version and source
+archive.
+```shell
+cd packaging/arch
+makepkg -s          # builds; installs makedepends via pacman
+package=$(makepkg --packagelist)
+sudo pacman -U "$package"
+
+The package conflicts with/provides `virtualbox`, installs to `/usr/lib/virtualbox`
+with `/usr/bin` entry points, a desktop entry, and the setuid `VBoxNetBrCtl`
+helper. After install, create a host bridge as described in
+[bridging/README.md](bridging/README.md) and point the VM at it:
+
+```shell
+VBoxManage modifyvm <vm> --nic1 bridged --bridgeadapter1 br0
+```
+
+The repository-root `patches/` directory contains the canonical, numerically
+ordered patch series. `packaging/arch/*.patch` entries are relative symlinks
+into it because makepkg requires local sources next to the PKGBUILD.
+
+For development, use `scripts/init-source.sh` to create a Git-managed source
+tree from the verified official archive. Make topic commits there, export them
+with `scripts/export-patches.sh`, and validate the result with
+`scripts/roundtrip-patches.sh` before promoting staged patches.
+
+Maintaining / following upstream updates:
+
+1. Follow `.agents/skills/virtualbox-kvm/references/upgrade.md` to acquire and
+   verify official inputs, create a fresh baseline, and review semantic impact.
+2. Regenerate local topic patches from the source commits and update the
+   package sources and checksums from the resulting files.
+3. Run the round-trip check, rebuild with `makepkg -C -s`, and perform the
+   physical-host KVM smoke tests in the development skill.
+
 ![Enabling KVM backend for VirtualBox in NixOS](vbox-kvm-nixos.gif)
 
 ### Other distribution packages
 
-We don't provide any packaging for Linux distributions ourselves. However, there are some
-enthusiasts out there who create packages, e.g., for Debian and Arch. Keep an eye on our
-issue tracker for more details.
+For other distributions, use the manual build instructions below or check the
+issue tracker for third-party packaging.
 
 ### Manual Compilation
 
@@ -115,11 +154,13 @@ time.
 
 ## Networking
 
-The new KVM backend utilizes the `--driverless` mode of VirtualBox. Some setups
-that require kernel module support will not work in this mode and prevent the
-VM from starting. Specifically, the Bridged adapter and "NAT Network" modes do
-not work. Only regular NAT is easily supported. More complex setups will need
-manual configuration, e.g., using `tun`/`tap` devices.
+The KVM backend utilizes the `--driverless` mode of VirtualBox. Setups that
+require the VirtualBox kernel modules do not work in this mode and prevent the
+VM from starting: specifically "NAT Network" mode and upstream's kernel-module
+based Bridged adapter. Regular NAT works. This fork implements the Bridged
+adapter without kernel modules by attaching the VM to a Linux host bridge; see
+[bridging/README.md](bridging/README.md) for the host-side setup (a LAN bridge,
+or an isolated bridge with NAT and DHCP).
 
 ## USB pass-through
 

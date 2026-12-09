@@ -1,0 +1,160 @@
+From 1200bd511b109ffda568f6be11de512c44a57326 Mon Sep 17 00:00:00 2001
+From: virtualbox-kvm-automation <virtualbox-kvm@localhost>
+Date: Tue, 8 Dec 2026 10:59:16 +0800
+Subject: [PATCH 6/9] Main: attach Bridged adapters to host bridges via
+ HostBridge
+
+On driverless Linux builds (no VBoxNetFlt) the Bridged attachment no
+longer feeds the configured name to TUNSETIFF, which only worked for a
+pre-created static TAP device and failed with a generic
+VERR_HOSTIF_INIT_FAILED for every physical interface.  Console now
+requires the name to be an existing Linux bridge (validated against
+/sys/class/net/<name>/bridge) and attaches the HostBridge driver to it,
+which creates the TAP port and enslaves it to the bridge via the setuid
+helper.  Empty and non-bridge names fail at VM start with messages that
+explain the bridge requirement.
+
+The static-TAP helpers (i_attachToTapInterface, i_detachFromTapInterface,
+maTapFD) are now compiled for FreeBSD only; Linux has no user left.
+---
+ src/VBox/Main/include/ConsoleImpl.h           |  4 +-
+ src/VBox/Main/src-client/ConsoleImpl.cpp      |  6 +-
+ .../src-client/ConsoleImplConfigCommon.cpp    | 55 ++++++++++++++++++-
+ 3 files changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/src/VBox/Main/include/ConsoleImpl.h b/src/VBox/Main/include/ConsoleImpl.h
+index 9d84fabd..899685a8 100644
+--- a/src/VBox/Main/include/ConsoleImpl.h
++++ b/src/VBox/Main/include/ConsoleImpl.h
+@@ -712,7 +712,7 @@ private:
+     HRESULT i_powerDown(IProgress *aProgress = NULL);
+ 
+ /* Note: FreeBSD needs this whether netflt is used or not. */
+-#if ((defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)) || defined(RT_OS_FREEBSD))
++#if defined(RT_OS_FREEBSD) && !defined(VBOX_WITH_NETFLT)
+     HRESULT i_attachToTapInterface(INetworkAdapter *networkAdapter);
+     HRESULT i_detachFromTapInterface(INetworkAdapter *networkAdapter);
+ #endif
+@@ -1206,7 +1206,7 @@ private:
+     } *mpIfSecKeyHlp;
+ 
+ /* Note: FreeBSD needs this whether netflt is used or not. */
+-#if ((defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)) || defined(RT_OS_FREEBSD))
++#if defined(RT_OS_FREEBSD) && !defined(VBOX_WITH_NETFLT)
+     Utf8Str      maTAPDeviceName[8];
+     RTFILE       maTapFD[8];
+ #endif
+diff --git a/src/VBox/Main/src-client/ConsoleImpl.cpp b/src/VBox/Main/src-client/ConsoleImpl.cpp
+index 8e1d4849..012ed59f 100644
+--- a/src/VBox/Main/src-client/ConsoleImpl.cpp
++++ b/src/VBox/Main/src-client/ConsoleImpl.cpp
+@@ -10588,7 +10588,7 @@ Console::i_usbDetachCallback(Console *that, PUVM pUVM, PCVMMR3VTABLE pVMM, PCRTU
+ #endif /* VBOX_WITH_USB */
+ 
+ /* Note: FreeBSD needs this whether netflt is used or not. */
+-#if ((defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)) || defined(RT_OS_FREEBSD))
++#if defined(RT_OS_FREEBSD) && !defined(VBOX_WITH_NETFLT)
+ 
+ /**
+  * Helper function to handle host interface device creation and attachment.
+@@ -10811,7 +10811,7 @@ HRESULT Console::i_detachFromTapInterface(INetworkAdapter *networkAdapter)
+     return hrc;
+ }
+ 
+-#endif /* (RT_OS_LINUX || RT_OS_FREEBSD) && !VBOX_WITH_NETFLT */
++#endif /* RT_OS_FREEBSD && !VBOX_WITH_NETFLT */
+ 
+ /**
+  * Called at power down to terminate host interface networking.
+@@ -10825,7 +10825,7 @@ HRESULT Console::i_powerDownHostInterfaces()
+     /* sanity check */
+     AssertReturn(isWriteLockOnCurrentThread(), E_FAIL);
+ 
+-#if (defined(RT_OS_LINUX) || defined(RT_OS_FREEBSD)) && !defined(VBOX_WITH_NETFLT)
++#if defined(RT_OS_FREEBSD) && !defined(VBOX_WITH_NETFLT)
+     /*
+      * Host TAP interface termination handling.
+      */
+diff --git a/src/VBox/Main/src-client/ConsoleImplConfigCommon.cpp b/src/VBox/Main/src-client/ConsoleImplConfigCommon.cpp
+index 17e485d1..1e58da20 100644
+--- a/src/VBox/Main/src-client/ConsoleImplConfigCommon.cpp
++++ b/src/VBox/Main/src-client/ConsoleImplConfigCommon.cpp
+@@ -107,6 +107,10 @@
+ #include <VBox/com/string.h>
+ #include <VBox/com/array.h>
+ 
++#if defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)
++# include <iprt/linux/sysfs.h>
++# include <net/if.h>              /* IFNAMSIZ; the Linux uapi <linux/if.h> clashes with this header. */
++#endif
+ #ifdef VBOX_WITH_NETFLT
+ # if defined(RT_OS_SOLARIS)
+ #  include <zone.h>
+@@ -2107,6 +2111,28 @@ int Console::i_configProxy(ComPtr<IVirtualBox> virtualBox, PCFGMNODE pCfg, const
+ }
+ 
+ 
++#if defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)
++/**
++ * Checks that a host bridge name is a well-formed Linux interface name, so it
++ * cannot escape into a path when formatted into /sys.  Mirrors the checks in
++ * the setuid VBoxNetBrCtl helper.
++ */
++static bool hostBridgeIsValidName(const char *pszName)
++{
++    size_t const cch = RTStrNLen(pszName, IFNAMSIZ);
++    if (cch == 0 || cch >= IFNAMSIZ)
++        return false;
++    for (size_t i = 0; i < cch; i++)
++    {
++        char const ch = pszName[i];
++        if (   !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && !(ch >= '0' && ch <= '9')
++            && ch != '.' && ch != '_' && ch != ':' && ch != '-')
++            return false;
++    }
++    return true;
++}
++#endif /* RT_OS_LINUX && !VBOX_WITH_NETFLT */
++
+ /**
+  * Construct the Network configuration tree
+  *
+@@ -2416,7 +2442,34 @@ int Console::i_configNetwork(const char *pszDevice,
+ 
+             case NetworkAttachmentType_Bridged:
+             {
+-#if (defined(RT_OS_LINUX) || defined(RT_OS_FREEBSD)) && !defined(VBOX_WITH_NETFLT)
++#if defined(RT_OS_LINUX) && !defined(VBOX_WITH_NETFLT)
++                /*
++                 * Driverless Linux build (no VBoxNetFlt): the Bridged attachment
++                 * connects the VM to an existing Linux host bridge.  The configured
++                 * name designates the bridge itself rather than a physical
++                 * interface; the HostBridge driver creates a TAP port on it via the
++                 * setuid VBoxNetBrCtl helper.  Provisioning the bridge (physical NIC
++                 * as its slave, or no slave plus NAT/DHCP) is host-side setup.
++                 */
++                hrc = aNetworkAdapter->COMGETTER(BridgedInterface)(bstr.asOutParam());            H();
++                Utf8Str const strBridge(bstr);
++                if (strBridge.isEmpty())
++                    return pVMM->pfnVMR3SetError(pUVM, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                                 N_("Bridged adapter %u: no bridge selected. This VirtualBox build attaches "
++                                                    "bridged adapters to a Linux bridge; select one as the bridged interface "
++                                                    "('VBoxManage modifyvm <vm> --nic%u bridged --bridgeadapter%u <bridge>')"),
++                                                 uInstance, uInstance + 1, uInstance + 1);
++                if (   !hostBridgeIsValidName(strBridge.c_str())
++                    || !RTLinuxSysFsExists("class/net/%s/bridge", strBridge.c_str()))
++                    return pVMM->pfnVMR3SetError(pUVM, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                                 N_("Bridged adapter %u: '%s' is not a Linux bridge. This VirtualBox build "
++                                                    "attaches bridged adapters to a Linux bridge, not to a physical interface "
++                                                    "('VBoxManage list bridgedifs' shows the bridges)"),
++                                                 uInstance, strBridge.c_str());
++                InsertConfigString(pLunL0, "Driver", "HostBridge");
++                InsertConfigNode(pLunL0, "Config", &pCfg);
++                InsertConfigString(pCfg, "Bridge", strBridge.c_str());
++#elif defined(RT_OS_FREEBSD) && !defined(VBOX_WITH_NETFLT)
+                 hrc = i_attachToTapInterface(aNetworkAdapter);
+                 if (FAILED(hrc))
+                 {
+-- 
+2.56.1
+

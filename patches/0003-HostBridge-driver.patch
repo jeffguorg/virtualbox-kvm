@@ -1,0 +1,1052 @@
+From fcea7ceffee5f822e30633f7d807f9e7b75800cc Mon Sep 17 00:00:00 2001
+From: virtualbox-kvm-automation <virtualbox-kvm@localhost>
+Date: Tue, 8 Dec 2026 10:54:50 +0800
+Subject: [PATCH 3/9] HostBridge: driver
+
+Add the HostBridge PDM network driver: a Linux TAP transport that attaches
+a virtual NIC to an existing Linux host bridge without VirtualBox kernel
+modules.  It creates a non-persistent "vboxtap%d" port (via the setuid
+helper when the VM user lacks CAP_NET_ADMIN), enslaves it to the bridge
+through VBoxNetBrCtl, and pumps frames like DrvTAP.
+
+The driver takes a single configuration value, "Bridge", the host bridge
+name.  Any other value is rejected.  Helper stderr is captured and included
+in VM error messages for diagnosable failures.
+---
+ src/VBox/Devices/Makefile.kmk              |   1 +
+ src/VBox/Devices/Network/DrvHostBridge.cpp | 974 +++++++++++++++++++++
+ src/VBox/Devices/build/VBoxDD.cpp          |  10 +
+ src/VBox/Devices/build/VBoxDD.h            |   3 +
+ 4 files changed, 988 insertions(+)
+ create mode 100644 src/VBox/Devices/Network/DrvHostBridge.cpp
+
+diff --git a/src/VBox/Devices/Makefile.kmk b/src/VBox/Devices/Makefile.kmk
+index 8139ca0d..eda15995 100644
+--- a/src/VBox/Devices/Makefile.kmk
++++ b/src/VBox/Devices/Makefile.kmk
+@@ -837,6 +837,7 @@ if !defined(VBOX_ONLY_EXTPACKS) && "$(intersects $(KBUILD_TARGET_ARCH),$(VBOX_SU
+ 
+  VBoxDD_SOURCES.linux += \
+  	Network/DrvTAP.cpp \
++ 	Network/DrvHostBridge.cpp \
+  	Parallel/DrvHostParallel.cpp
+ 
+  ifeq ($(KBUILD_TARGET),solaris)
+diff --git a/src/VBox/Devices/Network/DrvHostBridge.cpp b/src/VBox/Devices/Network/DrvHostBridge.cpp
+new file mode 100644
+index 00000000..849ba69e
+--- /dev/null
++++ b/src/VBox/Devices/Network/DrvHostBridge.cpp
+@@ -0,0 +1,974 @@
++/* $Id$ */
++/** @file
++ * DrvHostBridge - Linux TAP network transport driver attaching to a Linux host bridge.
++ *
++ * This driver connects a virtual NIC to an existing Linux host bridge ("br0",
++ * "vboxbr0", ...) without requiring any VirtualBox kernel modules:
++ *
++ *      1. It opens /dev/net/tun and creates a TAP interface named "vboxtapN"
++ *         (IFF_TAP|IFF_NO_PI, non-persistent, so it vanishes when the VM
++ *         releases the fd).  Creating a new interface requires CAP_NET_ADMIN,
++ *         so when TUNSETIFF fails with EPERM the driver asks the setuid helper
++ *         to create a persistent interface owned by the VM user first and then
++ *         attaches to it by name.
++ *      2. It invokes the setuid-root helper "VBoxNetBrCtl" to enslave the TAP
++ *         interface to the host bridge and bring it up.  The helper is
++ *         restricted to "vboxtap*" names and talks rtnetlink directly, so no
++ *         external tools are involved.  The bridge itself must already exist;
++ *         provisioning it (a physical NIC as its slave for LAN access, or no
++ *         slave plus NAT/DHCP for an isolated network) is host-side setup.
++ *
++ * The driver takes exactly one configuration value, "Bridge", naming the host
++ * bridge.  Console attaches it for the Bridged network attachment on driverless
++ * Linux builds (no VBoxNetFlt).  The frame pump is modeled on DrvTAP.cpp.
++ */
++
++/*
++ * Copyright (C) 2026 guochao <local>
++ *
++ * This file is part of VirtualBox base platform packages, as
++ * available from https://www.virtualbox.org.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation, in version 3 of the
++ * License.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <https://www.gnu.org/licenses/>.
++ *
++ * SPDX-License-Identifier: GPL-3.0-only
++ */
++
++
++/*********************************************************************************************************************************
++*   Header Files                                                                                                                 *
++*********************************************************************************************************************************/
++#define LOG_GROUP LOG_GROUP_DRV_TUN
++#include <VBox/log.h>
++#include <VBox/vmm/pdmdrv.h>
++#include <VBox/vmm/pdmnetifs.h>
++#include <VBox/vmm/pdmnetinline.h>
++
++#include <iprt/assert.h>
++
++#include <iprt/err.h>
++#include <iprt/env.h>
++#include <iprt/file.h>
++#include <iprt/mem.h>
++#include <iprt/path.h>
++#include <iprt/pipe.h>
++#include <iprt/process.h>
++#include <iprt/string.h>
++#include <iprt/thread.h>
++#include <iprt/uuid.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/poll.h>
++#include <unistd.h>
++/* linux/if.h + linux/if_tun.h give us struct ifreq/IFF_* without
++ * conflicting with glibc's <net/if.h>, which must not be mixed in. */
++#include <linux/if.h>
++#include <linux/if_tun.h>
++
++#include "VBoxDD.h"
++
++
++/*********************************************************************************************************************************
++*   Defined Constants And Macros                                                                                                 *
++*********************************************************************************************************************************/
++/** PDM driver name, also used for logs (per instance) and statistics. */
++#define DRVHOSTBRIDGE_NAME          "HostBridge"
++/** Name of the setuid helper enslaving the TAP device to the host bridge. */
++#define DRVHOSTBRIDGE_CTL_NAME      "VBoxNetBrCtl"
++/** TAP interface name template; the kernel substitutes the first free unit number. */
++#define DRVHOSTBRIDGE_TAP_TEMPLATE  "vboxtap%d"
++
++
++/*********************************************************************************************************************************
++*   Structures and Typedefs                                                                                                      *
++*********************************************************************************************************************************/
++/**
++ * HostBridge driver instance data.
++ *
++ * @implements PDMINETWORKUP
++ */
++typedef struct DRVHOSTBRIDGE
++{
++    /** The network interface. */
++    PDMINETWORKUP           INetworkUp;
++    /** The network port interface of the driver/device above us. */
++    PPDMINETWORKDOWN        pIAboveNet;
++    /** Pointer to the driver instance. */
++    PPDMDRVINS              pDrvIns;
++    /** TAP device file handle. */
++    RTFILE                  hFileDevice;
++    /** The TAP device name (always "vboxtap*" prefixed, process heap). */
++    char                   *pszIfName;
++    /** The host bridge name (process heap). */
++    char                   *pszBridge;
++    /** Whether the helper successfully attached the TAP to the bridge. */
++    bool                    fAttached;
++    /** The write end of the control pipe. */
++    RTPIPE                  hPipeWrite;
++    /** The read end of the control pipe. */
++    RTPIPE                  hPipeRead;
++    /** Reader thread. */
++    PPDMTHREAD              pThread;
++    /** Transmit lock used by drvHostBridgeNetworkUp_BeginXmit. */
++    RTCRITSECT              XmitLock;
++
++#ifdef VBOX_WITH_STATISTICS
++    /** Number of sent packets. */
++    STAMCOUNTER             StatPktSent;
++    /** Number of sent bytes. */
++    STAMCOUNTER             StatPktSentBytes;
++    /** Number of received packets. */
++    STAMCOUNTER             StatPktRecv;
++    /** Number of received bytes. */
++    STAMCOUNTER             StatPktRecvBytes;
++    /** Profiling packet transmit runs. */
++    STAMPROFILE             StatTransmit;
++    /** Profiling packet receive runs. */
++    STAMPROFILEADV          StatReceive;
++#endif /* VBOX_WITH_STATISTICS */
++} DRVHOSTBRIDGE, *PDRVHOSTBRIDGE;
++
++
++/** Converts a pointer to DRVHOSTBRIDGE::INetworkUp to a PDRVHOSTBRIDGE. */
++#define PDMINETWORKUP_2_DRVHOSTBRIDGE(pInterface) \
++    ( (PDRVHOSTBRIDGE)((uintptr_t)pInterface - RT_UOFFSETOF(DRVHOSTBRIDGE, INetworkUp)) )
++
++
++/*********************************************************************************************************************************
++*   Internal Functions                                                                                                           *
++*********************************************************************************************************************************/
++/**
++ * Validates a Linux interface name the way the helper does: 1..IFNAMSIZ-1
++ * characters from [A-Za-z0-9._:-].  This also keeps the name from escaping
++ * into a path when the caller formats it into /sys.
++ *
++ * @returns true if valid, false if not.
++ * @param   pszName      The interface name.
++ */
++static bool drvHostBridgeIsValidIfName(const char *pszName)
++{
++    size_t const cch = RTStrNLen(pszName, IFNAMSIZ);
++    if (cch == 0 || cch >= IFNAMSIZ)
++        return false;
++    for (size_t i = 0; i < cch; i++)
++    {
++        char const ch = pszName[i];
++        if (   !(   (ch >= 'a' && ch <= 'z')
++                || (ch >= 'A' && ch <= 'Z')
++                || (ch >= '0' && ch <= '9'))
++            && ch != '.'
++            && ch != '_'
++            && ch != ':'
++            && ch != '-')
++            return false;
++    }
++    return true;
++}
++
++
++/**
++ * Locates the VBoxNetBrCtl helper executable next to the VM process.
++ *
++ * @returns VBox status code.
++ * @param   pszBuf      Where to store the full path.
++ * @param   cbBuf       Size of the buffer.
++ */
++static int drvHostBridgeResolveCtlPath(char *pszBuf, size_t cbBuf)
++{
++    int rc = RTPathExecDir(pszBuf, cbBuf - sizeof("/" DRVHOSTBRIDGE_CTL_NAME));
++    if (RT_SUCCESS(rc))
++        rc = RTStrCat(pszBuf, cbBuf, "/" DRVHOSTBRIDGE_CTL_NAME);
++    if (RT_FAILURE(rc))
++        return rc;
++    if (!RTPathExists(pszBuf))
++        return VERR_FILE_NOT_FOUND;
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * Drains a pipe into a buffer, trimming trailing newlines and terminating it.
++ * The helper only ever prints a few hundred bytes, so draining after waiting
++ * for it cannot deadlock.
++ */
++static void drvHostBridgeCapturePipe(RTPIPE hPipe, char *pszBuf, size_t cbBuf)
++{
++    size_t off = 0;
++    for (;;)
++    {
++        size_t cbRead = 0;
++        int rc = RTPipeRead(hPipe, &pszBuf[off], cbBuf - 1 - off, &cbRead);
++        if (RT_FAILURE(rc) || cbRead == 0)
++            break;
++        off += cbRead;
++        if (off >= cbBuf - 1)
++            break;
++    }
++    RTPipeClose(hPipe);
++    pszBuf[off] = '\0';
++    while (off > 0 && (pszBuf[off - 1] == '\n' || pszBuf[off - 1] == '\r'))
++        pszBuf[--off] = '\0';
++}
++
++
++/**
++ * Runs "VBoxNetBrCtl <action> <ifname> [arg]" and waits for it, capturing the
++ * helper's stdout and stderr for error reporting.
++ *
++ * @returns VBox status code (VERR_ACCESS_DENIED if the helper exits non-zero).
++ * @param   pThis       The instance data.
++ * @param   pszAction   The helper subcommand ("create", "attach" or "detach").
++ * @param   pszArg      Third helper argument, NULL for "detach".
++ * @param   pszStdOut   Where to store captured stdout, NULL to discard.
++ * @param   cbStdOut    Size of the stdout buffer.
++ * @param   pszDiag     Where to store captured stderr (always set).
++ * @param   cbDiag      Size of the diagnostics buffer.
++ */
++static int drvHostBridgeRunCtl(PDRVHOSTBRIDGE pThis, const char *pszAction, const char *pszArg,
++                               char *pszStdOut, size_t cbStdOut, char *pszDiag, size_t cbDiag)
++{
++    RTStrCopy(pszDiag, cbDiag, "no details");
++    if (pszStdOut)
++        RTStrCopy(pszStdOut, cbStdOut, "");
++
++    int const iInstance = pThis->pDrvIns->iInstance;
++    char szCtl[RTPATH_MAX];
++    int rc = drvHostBridgeResolveCtlPath(szCtl, sizeof(szCtl));
++    if (RT_FAILURE(rc))
++    {
++        RTStrPrintf(pszDiag, cbDiag, DRVHOSTBRIDGE_CTL_NAME " helper not found (%Rrc)", rc);
++        return rc;
++    }
++
++    char szActionIf[128];
++    RTStrPrintf(szActionIf, sizeof(szActionIf), "'%s %s %s%s%s'", szCtl, pszAction, pThis->pszIfName,
++                pszArg ? " " : "", pszArg ? pszArg : "");
++
++    const char *apszArgs[5];
++    apszArgs[0] = szCtl;
++    apszArgs[1] = pszAction;
++    apszArgs[2] = pThis->pszIfName;
++    apszArgs[3] = pszArg;
++    apszArgs[4] = NULL;
++
++    RTPIPE hStdOutR = NIL_RTPIPE;
++    RTPIPE hStdOutW = NIL_RTPIPE;
++    RTPIPE hStdErrR = NIL_RTPIPE;
++    RTPIPE hStdErrW = NIL_RTPIPE;
++    rc = RTPipeCreate(&hStdErrR, &hStdErrW, 0 /*fFlags*/);
++    AssertRCReturn(rc, rc);
++    if (pszStdOut)
++    {
++        rc = RTPipeCreate(&hStdOutR, &hStdOutW, 0 /*fFlags*/);
++        if (RT_FAILURE(rc))
++        {
++            RTPipeClose(hStdErrR);
++            RTPipeClose(hStdErrW);
++            return rc;
++        }
++    }
++
++    RTHANDLE hStdOut;
++    hStdOut.enmType = pszStdOut ? RTHANDLETYPE_PIPE : RTHANDLETYPE_INVALID;
++    hStdOut.u.hPipe = hStdOutW;
++    RTHANDLE hStdErr;
++    hStdErr.enmType     = RTHANDLETYPE_PIPE;
++    hStdErr.u.hPipe     = hStdErrW;
++
++    RTPROCESS hProc;
++    rc = RTProcCreateEx(szCtl, apszArgs, RTENV_DEFAULT, 0 /*fFlags*/,
++                        NULL /*phStdIn*/, pszStdOut ? &hStdOut : NULL, &hStdErr,
++                        NULL /*pszAsUser*/, NULL /*pszPassword*/, NULL /*pvExtraData*/, &hProc);
++    RTPipeClose(hStdErrW);
++    if (pszStdOut)
++        RTPipeClose(hStdOutW);
++    if (RT_FAILURE(rc))
++    {
++        RTPipeClose(hStdErrR);
++        if (pszStdOut)
++            RTPipeClose(hStdOutR);
++        RTStrPrintf(pszDiag, cbDiag, "failed to execute " DRVHOSTBRIDGE_CTL_NAME ": %Rrc", rc);
++        return rc;
++    }
++
++    RTPROCSTATUS Status;
++    rc = RTProcWait(hProc, 0 /*fFlags*/, &Status);
++    if (pszStdOut)
++        drvHostBridgeCapturePipe(hStdOutR, pszStdOut, cbStdOut);
++    drvHostBridgeCapturePipe(hStdErrR, pszDiag, cbDiag);
++    if (RT_FAILURE(rc))
++        return rc;
++    if (Status.enmReason != RTPROCEXITREASON_NORMAL || Status.iStatus != 0)
++    {
++        LogRel((DRVHOSTBRIDGE_NAME "#%d: %s failed: iStatus=%d enmReason=%d (%s)\n",
++                iInstance, szActionIf, Status.iStatus, Status.enmReason, pszDiag));
++        return VERR_ACCESS_DENIED;
++    }
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * Creates the TAP interface and attaches it to the host bridge.
++ *
++ * @returns VBox status code.
++ * @param   pThis       The instance data.
++ */
++static int drvHostBridgeAttach(PDRVHOSTBRIDGE pThis)
++{
++    int const iInstance = pThis->pDrvIns->iInstance;
++
++    /*
++     * Open the TUN/TAP control device and create the interface.
++     */
++    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
++    if (fd < 0)
++        return PDMDrvHlpVMSetError(pThis->pDrvIns, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                   N_("Failed to open /dev/net/tun: %s (check tun module and group access)"),
++                                   strerror(errno));
++
++    struct ifreq IfReq;
++    memset(&IfReq, 0, sizeof(IfReq));
++    IfReq.ifr_flags = IFF_TAP | IFF_NO_PI;
++    RTStrCopy(IfReq.ifr_name, sizeof(IfReq.ifr_name), pThis->pszIfName);
++    if (ioctl(fd, TUNSETIFF, &IfReq) < 0)
++    {
++        int const iErr = errno;
++
++        /*
++         * Creating a new TAP interface requires CAP_NET_ADMIN, which the VM
++         * process does not have.  Fall back to the setuid helper creating a
++         * persistent interface owned by us, then attach to it by name
++         * (attach-by-name works for the owner without any capability).
++         */
++        if (iErr == EPERM || iErr == EACCES)
++        {
++            LogRel((DRVHOSTBRIDGE_NAME "#%d: TUNSETIFF for '%s' failed with %s, asking " DRVHOSTBRIDGE_CTL_NAME " to create it\n",
++                    iInstance, pThis->pszIfName, strerror(iErr)));
++            char szUid[32];
++            RTStrPrintf(szUid, sizeof(szUid), "%d", (int)getuid());
++            char szActual[IFNAMSIZ];
++            char szDiag[512];
++            int rc = drvHostBridgeRunCtl(pThis, "create", szUid, szActual, sizeof(szActual), szDiag, sizeof(szDiag));
++            if (RT_SUCCESS(rc) && szActual[0] == '\0')
++                rc = VERR_INVALID_PARAMETER;
++            if (RT_SUCCESS(rc))
++            {
++                /* Adopt the concrete name the helper created before attaching
++                   by name.  This is mandatory for "%d" templates: re-issuing
++                   TUNSETIFF with the template would allocate a second
++                   interface and leak the helper's one. */
++                char *pszActual = RTStrDup(szActual);
++                if (pszActual)
++                {
++                    RTStrFree(pThis->pszIfName);
++                    pThis->pszIfName = pszActual;
++                    RTStrCopy(IfReq.ifr_name, sizeof(IfReq.ifr_name), pThis->pszIfName);
++                    if (ioctl(fd, TUNSETIFF, &IfReq) == 0)
++                        rc = VINF_SUCCESS;
++                    else
++                        rc = RTErrConvertFromErrno(errno);
++                }
++                else
++                    rc = VERR_NO_MEMORY;
++            }
++            if (RT_FAILURE(rc))
++            {
++                close(fd);
++                return PDMDrvHlpVMSetError(pThis->pDrvIns, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                           N_("Failed to create TAP interface '%s' via " DRVHOSTBRIDGE_CTL_NAME ": %Rrc (%s)"),
++                                           pThis->pszIfName, rc, szDiag);
++            }
++        }
++        else
++        {
++            close(fd);
++            return PDMDrvHlpVMSetError(pThis->pDrvIns, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                       N_("TUNSETIFF failed for '%s': %s"), pThis->pszIfName, strerror(iErr));
++        }
++    }
++
++    /*
++     * Make sure the interface is non-persistent: when the VM releases the
++     * fd (clean exit or crash), the kernel removes the TAP device and its
++     * bridge membership automatically.  For an interface we own this ioctl
++     * needs no capability.
++     */
++    if (ioctl(fd, TUNSETPERSIST, 0) < 0)
++        LogRel((DRVHOSTBRIDGE_NAME "#%d: warning: failed to clear persistence of '%s': %s\n",
++                iInstance, pThis->pszIfName, strerror(errno)));
++
++    /* TUNSETIFF returns the name it actually bound, i.e. the template with the
++       unit number the kernel allocated substituted.  Adopt the concrete name so
++       that bridge attach/detach and logging refer to the real interface. */
++    char *pszActual = RTStrDup(IfReq.ifr_name);
++    if (!pszActual)
++    {
++        close(fd);
++        return PDMDrvHlpVMSetError(pThis->pDrvIns, VERR_NO_MEMORY, RT_SRC_POS,
++                                   N_("Failed to record the allocated TAP interface name"));
++    }
++    RTStrFree(pThis->pszIfName);
++    pThis->pszIfName = pszActual;
++
++    pThis->hFileDevice = (RTFILE)(uintptr_t)fd;
++
++    /*
++     * Enslave to the host bridge via the setuid helper.
++     */
++    char szDiag[512];
++    int rc = drvHostBridgeRunCtl(pThis, "attach", pThis->pszBridge, NULL /*pszStdOut*/, 0, szDiag, sizeof(szDiag));
++    if (RT_FAILURE(rc))
++        return PDMDrvHlpVMSetError(pThis->pDrvIns, VERR_HOSTIF_INIT_FAILED, RT_SRC_POS,
++                                   N_("Failed to attach '%s' to bridge '%s': %s"),
++                                   pThis->pszIfName, pThis->pszBridge, szDiag);
++    pThis->fAttached = true;
++    LogRel((DRVHOSTBRIDGE_NAME "#%d: attached '%s' to bridge '%s'\n", iInstance, pThis->pszIfName, pThis->pszBridge));
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnBeginXmit}
++ */
++static DECLCALLBACK(int) drvHostBridgeNetworkUp_BeginXmit(PPDMINETWORKUP pInterface, bool fOnWorkerThread)
++{
++    RT_NOREF(fOnWorkerThread);
++    PDRVHOSTBRIDGE pThis = PDMINETWORKUP_2_DRVHOSTBRIDGE(pInterface);
++    return RTCritSectEnter(&pThis->XmitLock);
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnAllocBuf}
++ */
++static DECLCALLBACK(int) drvHostBridgeNetworkUp_AllocBuf(PPDMINETWORKUP pInterface, size_t cbMin,
++                                                         PCPDMNETWORKGSO pGso, PPPDMSCATTERGATHER ppSgBuf)
++{
++    RT_NOREF(pInterface);
++    PPDMSCATTERGATHER pSgBuf = (PPDMSCATTERGATHER)RTMemAlloc(  RT_ALIGN_Z(sizeof(*pSgBuf), 16)
++                                                             + RT_ALIGN_Z(cbMin, 16)
++                                                             + (pGso ? RT_ALIGN_Z(sizeof(*pGso), 16) : 0));
++    if (!pSgBuf)
++        return VERR_NO_MEMORY;
++
++    pSgBuf->fFlags         = PDMSCATTERGATHER_FLAGS_MAGIC | PDMSCATTERGATHER_FLAGS_OWNER_1;
++    pSgBuf->cbUsed         = 0;
++    pSgBuf->cbAvailable    = RT_ALIGN_Z(cbMin, 16);
++    pSgBuf->pvAllocator    = NULL;
++    if (!pGso)
++        pSgBuf->pvUser     = NULL;
++    else
++    {
++        pSgBuf->pvUser     = (uint8_t *)(pSgBuf + 1) + pSgBuf->cbAvailable;
++        *(PPDMNETWORKGSO)pSgBuf->pvUser = *pGso;
++    }
++    pSgBuf->cSegs          = 1;
++    pSgBuf->aSegs[0].cbSeg = pSgBuf->cbAvailable;
++    pSgBuf->aSegs[0].pvSeg = pSgBuf + 1;
++
++    *ppSgBuf = pSgBuf;
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnFreeBuf}
++ */
++static DECLCALLBACK(int) drvHostBridgeNetworkUp_FreeBuf(PPDMINETWORKUP pInterface, PPDMSCATTERGATHER pSgBuf)
++{
++    RT_NOREF(pInterface);
++    if (pSgBuf)
++    {
++        Assert((pSgBuf->fFlags & PDMSCATTERGATHER_FLAGS_MAGIC_MASK) == PDMSCATTERGATHER_FLAGS_MAGIC);
++        pSgBuf->fFlags = 0;
++        RTMemFree(pSgBuf);
++    }
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnSendBuf}
++ */
++static DECLCALLBACK(int) drvHostBridgeNetworkUp_SendBuf(PPDMINETWORKUP pInterface, PPDMSCATTERGATHER pSgBuf, bool fOnWorkerThread)
++{
++    RT_NOREF(fOnWorkerThread);
++    PDRVHOSTBRIDGE pThis = PDMINETWORKUP_2_DRVHOSTBRIDGE(pInterface);
++    STAM_COUNTER_INC(&pThis->StatPktSent);
++    STAM_COUNTER_ADD(&pThis->StatPktSentBytes, pSgBuf->cbUsed);
++    STAM_PROFILE_START(&pThis->StatTransmit, a);
++
++    AssertPtr(pSgBuf);
++    Assert((pSgBuf->fFlags & PDMSCATTERGATHER_FLAGS_MAGIC_MASK) == PDMSCATTERGATHER_FLAGS_MAGIC);
++    Assert(RTCritSectIsOwner(&pThis->XmitLock));
++
++    int rc;
++    if (!pSgBuf->pvUser)
++        rc = RTFileWrite(pThis->hFileDevice, pSgBuf->aSegs[0].pvSeg, pSgBuf->cbUsed, NULL);
++    else
++    {
++        /* GSO: carve into plain frames, the TAP device has no offload headers. */
++        uint8_t         abHdrScratch[256];
++        uint8_t const  *pbFrame = (uint8_t const *)pSgBuf->aSegs[0].pvSeg;
++        PCPDMNETWORKGSO pGso    = (PCPDMNETWORKGSO)pSgBuf->pvUser;
++        uint32_t const  cSegs   = PDMNetGsoCalcSegmentCount(pGso, pSgBuf->cbUsed);
++        Assert(cSegs > 1);
++        rc = VINF_SUCCESS;
++        for (size_t iSeg = 0; iSeg < cSegs; iSeg++)
++        {
++            uint32_t cbSegFrame;
++            void *pvSegFrame = PDMNetGsoCarveSegmentQD(pGso, (uint8_t *)pbFrame, pSgBuf->cbUsed, abHdrScratch,
++                                                       iSeg, cSegs, &cbSegFrame);
++            rc = RTFileWrite(pThis->hFileDevice, pvSegFrame, cbSegFrame, NULL);
++            if (RT_FAILURE(rc))
++                break;
++        }
++    }
++
++    pSgBuf->fFlags = 0;
++    RTMemFree(pSgBuf);
++
++    STAM_PROFILE_STOP(&pThis->StatTransmit, a);
++    if (RT_FAILURE(rc))
++        rc = rc == VERR_NO_MEMORY ? VERR_NET_NO_BUFFER_SPACE : VERR_NET_DOWN;
++    return rc;
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnEndXmit}
++ */
++static DECLCALLBACK(void) drvHostBridgeNetworkUp_EndXmit(PPDMINETWORKUP pInterface)
++{
++    PDRVHOSTBRIDGE pThis = PDMINETWORKUP_2_DRVHOSTBRIDGE(pInterface);
++    RTCritSectLeave(&pThis->XmitLock);
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnSetPromiscuousMode}
++ */
++static DECLCALLBACK(void) drvHostBridgeNetworkUp_SetPromiscuousMode(PPDMINETWORKUP pInterface, bool fPromiscuous)
++{
++    RT_NOREF(pInterface, fPromiscuous);
++    /* Bridge port membership already delivers what the guest needs. */
++}
++
++
++/**
++ * @interface_method_impl{PDMINETWORKUP,pfnNotifyLinkChanged}
++ */
++static DECLCALLBACK(void) drvHostBridgeNetworkUp_NotifyLinkChanged(PPDMINETWORKUP pInterface, PDMNETWORKLINKSTATE enmLinkState)
++{
++    RT_NOREF(pInterface, enmLinkState);
++    LogFlow(("drvHostBridgeNetworkUp_NotifyLinkChanged: enmLinkState=%d\n", enmLinkState));
++}
++
++
++/**
++ * Asynchronous I/O thread for handling receive.
++ *
++ * @returns VINF_SUCCESS (ignored).
++ * @param   pDrvIns     Pointer to a DRVHOSTBRIDGE driver instance.
++ * @param   pThread     Thread handle.
++ */
++static DECLCALLBACK(int) drvHostBridgeAsyncIoThread(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
++{
++    PDRVHOSTBRIDGE pThis = PDMINS_2_DATA(pDrvIns, PDRVHOSTBRIDGE);
++    LogFlow(("drvHostBridgeAsyncIoThread: pThis=%p\n", pThis));
++
++    if (pThread->enmState == PDMTHREADSTATE_INITIALIZING)
++        return VINF_SUCCESS;
++
++    STAM_PROFILE_ADV_START(&pThis->StatReceive, a);
++    /*
++     * Polling loop.
++     */
++    while (pThread->enmState == PDMTHREADSTATE_RUNNING)
++    {
++        struct pollfd aFDs[2];
++        aFDs[0].fd      = RTFileToNative(pThis->hFileDevice);
++        aFDs[0].events  = POLLIN | POLLPRI;
++        aFDs[0].revents = 0;
++        aFDs[1].fd      = RTPipeToNative(pThis->hPipeRead);
++        aFDs[1].events  = POLLIN | POLLPRI | POLLERR | POLLHUP;
++        aFDs[1].revents = 0;
++        STAM_PROFILE_ADV_STOP(&pThis->StatReceive, a);
++        errno = 0;
++        int rc = poll(&aFDs[0], RT_ELEMENTS(aFDs), -1 /* infinite */);
++
++        if (pThread->enmState != PDMTHREADSTATE_RUNNING)
++            break;
++
++        STAM_PROFILE_ADV_START(&pThis->StatReceive, a);
++        if (    rc > 0
++            &&  (aFDs[0].revents & (POLLIN | POLLPRI))
++            &&  !aFDs[1].revents)
++        {
++            /*
++             * Read one frame and pass it up.
++             */
++            char achBuf[16384];
++            size_t cbRead = 0;
++            rc = RTFileRead(pThis->hFileDevice, achBuf, sizeof(achBuf), &cbRead);
++            if (RT_SUCCESS(rc))
++            {
++                STAM_PROFILE_ADV_STOP(&pThis->StatReceive, a);
++                int rc1 = pThis->pIAboveNet->pfnWaitReceiveAvail(pThis->pIAboveNet, RT_INDEFINITE_WAIT);
++                STAM_PROFILE_ADV_START(&pThis->StatReceive, a);
++                if (RT_FAILURE(rc1))
++                    continue;
++
++                STAM_COUNTER_INC(&pThis->StatPktRecv);
++                STAM_COUNTER_ADD(&pThis->StatPktRecvBytes, cbRead);
++                rc1 = pThis->pIAboveNet->pfnReceive(pThis->pIAboveNet, achBuf, cbRead);
++                AssertRC(rc1);
++            }
++            else
++            {
++                LogFlow(("drvHostBridgeAsyncIoThread: RTFileRead -> %Rrc\n", rc));
++                if (rc == VERR_INVALID_HANDLE)
++                    break;
++                RTThreadYield();
++            }
++        }
++        else if (rc > 0 && aFDs[1].revents)
++        {
++            LogFlow(("drvHostBridgeAsyncIoThread: control message: enmState=%d revents=%#x\n",
++                     pThread->enmState, aFDs[1].revents));
++            if (aFDs[1].revents & (POLLHUP | POLLERR | POLLNVAL))
++                break;
++
++            /* drain the pipe */
++            char ch;
++            size_t cbRead;
++            RTPipeRead(pThis->hPipeRead, &ch, 1, &cbRead);
++        }
++        else
++        {
++            if (errno == EINTR)
++                Log(("drvHostBridgeAsyncIoThread: EINTR, continuing\n"));
++            else
++                AssertMsgFailed(("rc=%d revents=%#x,%#x errno=%d %s\n",
++                                 rc, aFDs[0].revents, aFDs[1].revents, errno, strerror(errno)));
++            RTThreadYield();
++        }
++    }
++
++    LogFlow(("drvHostBridgeAsyncIoThread: returns\n"));
++    STAM_PROFILE_ADV_STOP(&pThis->StatReceive, a);
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * Unblock the receive thread so it can respond to a state change.
++ *
++ * @returns VBox status code.
++ * @param   pDrvIns     The driver instance.
++ * @param   pThread     The I/O thread.
++ */
++static DECLCALLBACK(int) drvHostBridgeAsyncIoWakeup(PPDMDRVINS pDrvIns, PPDMTHREAD pThread)
++{
++    RT_NOREF(pThread);
++    PDRVHOSTBRIDGE pThis = PDMINS_2_DATA(pDrvIns, PDRVHOSTBRIDGE);
++
++    size_t cbIgnored;
++    int rc = RTPipeWrite(pThis->hPipeWrite, "", 1, &cbIgnored);
++    AssertRC(rc);
++
++    return VINF_SUCCESS;
++}
++
++
++/**
++ * @interface_method_impl{PDMIBASE,pfnQueryInterface}
++ */
++static DECLCALLBACK(void *) drvHostBridgeQueryInterface(PPDMIBASE pInterface, const char *pszIID)
++{
++    PPDMDRVINS      pDrvIns = PDMIBASE_2_PDMDRV(pInterface);
++    PDRVHOSTBRIDGE pThis   = PDMINS_2_DATA(pDrvIns, PDRVHOSTBRIDGE);
++
++    PDMIBASE_RETURN_INTERFACE(pszIID, PDMIBASE, &pDrvIns->IBase);
++    PDMIBASE_RETURN_INTERFACE(pszIID, PDMINETWORKUP, &pThis->INetworkUp);
++    return NULL;
++}
++
++
++/**
++ * Destruct a driver instance.
++ *
++ * Most VM resources are freed by the VM. This callback is provided so that any non-VM
++ * resources can be freed correctly.
++ *
++ * @param   pDrvIns     The driver instance data.
++ */
++static DECLCALLBACK(void) drvHostBridgeDestruct(PPDMDRVINS pDrvIns)
++{
++    LogFlow(("drvHostBridgeDestruct\n"));
++    PDRVHOSTBRIDGE pThis = PDMINS_2_DATA(pDrvIns, PDRVHOSTBRIDGE);
++    PDMDRV_CHECK_VERSIONS_RETURN_VOID(pDrvIns);
++
++    int rc;
++
++    /*
++     * Detach the TAP from the bridge.  Best effort only: the TAP interface is
++     * non-persistent, so closing the fd removes it (and its bridge membership)
++     * anyway.  This just keeps the host tidy when the fd outlives the bridge.
++     */
++    if (pThis->fAttached)
++    {
++        char szDiag[512];
++        rc = drvHostBridgeRunCtl(pThis, "detach", NULL, NULL, 0, szDiag, sizeof(szDiag));
++        if (RT_FAILURE(rc))
++            LogRel((DRVHOSTBRIDGE_NAME "#%d: warning: failed to detach '%s' (%Rrc: %s)\n",
++                    pDrvIns->iInstance, pThis->pszIfName, rc, szDiag));
++        pThis->fAttached = false;
++    }
++
++    /*
++     * Terminate the control pipe and close the TAP device.
++     */
++    if (pThis->hPipeWrite != NIL_RTPIPE)
++    {
++        rc = RTPipeClose(pThis->hPipeWrite); AssertRC(rc);
++        pThis->hPipeWrite = NIL_RTPIPE;
++    }
++    if (pThis->hPipeRead != NIL_RTPIPE)
++    {
++        rc = RTPipeClose(pThis->hPipeRead); AssertRC(rc);
++        pThis->hPipeRead = NIL_RTPIPE;
++    }
++
++    if (pThis->hFileDevice != NIL_RTFILE)
++    {
++        rc = RTFileClose(pThis->hFileDevice); AssertRC(rc);
++        pThis->hFileDevice = NIL_RTFILE;
++    }
++
++    RTStrFree(pThis->pszIfName);
++    pThis->pszIfName = NULL;
++    RTStrFree(pThis->pszBridge);
++    pThis->pszBridge = NULL;
++
++    if (RTCritSectIsInitialized(&pThis->XmitLock))
++        RTCritSectDelete(&pThis->XmitLock);
++
++#ifdef VBOX_WITH_STATISTICS
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatPktSent);
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatPktSentBytes);
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatPktRecv);
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatPktRecvBytes);
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatTransmit);
++    PDMDrvHlpSTAMDeregister(pDrvIns, &pThis->StatReceive);
++#endif /* VBOX_WITH_STATISTICS */
++}
++
++
++/**
++ * Takes ownership of a CFGM string for the rest of the driver's lifetime.
++ *
++ * PDMDRVHLPR3 provides pfnMMHeapFree but no MM-heap allocation callback, so
++ * every string this driver owns beyond the initial query (adopted TAP names)
++ * must live in the process heap, allocated with RTStrDup and released with
++ * RTStrFree.  This helper converts a CFGM (MM-heap) query result into a
++ * process-heap copy and releases the original, keeping each string field on a
++ * single allocator from construction to destruction.  Mixing the two
++ * allocators on one field corrupts the heap.
++ *
++ * @returns VBox status code (VERR_NO_MEMORY on allocation failure).
++ * @param   pDrvIns             Driver instance.
++ * @param   ppsz                Pointer to the CFGM-allocated string; replaced
++ *                              with a process-heap copy on success.
++ */
++static int drvHostBridgeOwnString(PPDMDRVINS pDrvIns, char **ppsz)
++{
++    char *psz = RTStrDup(*ppsz);
++    if (psz)
++        PDMDrvHlpMMHeapFree(pDrvIns, *ppsz);
++    *ppsz = psz;
++    return psz ? VINF_SUCCESS : VERR_NO_MEMORY;
++}
++
++
++/**
++ * Construct a HostBridge network transport driver instance.
++ *
++ * @copydoc FNPDMDRVCONSTRUCT
++ */
++static DECLCALLBACK(int) drvHostBridgeConstruct(PPDMDRVINS pDrvIns, PCFGMNODE pCfg, uint32_t fFlags)
++{
++    RT_NOREF(fFlags);
++    PDMDRV_CHECK_VERSIONS_RETURN(pDrvIns);
++    PDRVHOSTBRIDGE pThis = PDMINS_2_DATA(pDrvIns, PDRVHOSTBRIDGE);
++    PCPDMDRVHLPR3   pHlp  = pDrvIns->pHlpR3;
++
++    /*
++     * Init the static parts.
++     */
++    pThis->pDrvIns                   = pDrvIns;
++    pThis->hFileDevice               = NIL_RTFILE;
++    pThis->pszIfName                 = NULL;
++    pThis->pszBridge                 = NULL;
++    pThis->fAttached                 = false;
++    pThis->hPipeWrite                = NIL_RTPIPE;
++    pThis->hPipeRead                 = NIL_RTPIPE;
++    pThis->pThread                   = NULL;
++
++    /* IBase */
++    pDrvIns->IBase.pfnQueryInterface = drvHostBridgeQueryInterface;
++    /* INetwork */
++    pThis->INetworkUp.pfnBeginXmit          = drvHostBridgeNetworkUp_BeginXmit;
++    pThis->INetworkUp.pfnAllocBuf           = drvHostBridgeNetworkUp_AllocBuf;
++    pThis->INetworkUp.pfnFreeBuf            = drvHostBridgeNetworkUp_FreeBuf;
++    pThis->INetworkUp.pfnSendBuf            = drvHostBridgeNetworkUp_SendBuf;
++    pThis->INetworkUp.pfnEndXmit            = drvHostBridgeNetworkUp_EndXmit;
++    pThis->INetworkUp.pfnSetPromiscuousMode = drvHostBridgeNetworkUp_SetPromiscuousMode;
++    pThis->INetworkUp.pfnNotifyLinkChanged  = drvHostBridgeNetworkUp_NotifyLinkChanged;
++
++#ifdef VBOX_WITH_STATISTICS
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatPktSent,       STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_OCCURENCES,     "Number of sent packets.",     "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Packets/Sent", pDrvIns->iInstance);
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatPktSentBytes,  STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_BYTES,          "Number of sent bytes.",       "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Bytes/Sent", pDrvIns->iInstance);
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatPktRecv,       STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_OCCURENCES,     "Number of received packets.", "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Packets/Received", pDrvIns->iInstance);
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatPktRecvBytes,  STAMTYPE_COUNTER, STAMVISIBILITY_ALWAYS, STAMUNIT_BYTES,          "Number of received bytes.",   "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Bytes/Received", pDrvIns->iInstance);
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatTransmit,      STAMTYPE_PROFILE, STAMVISIBILITY_ALWAYS, STAMUNIT_TICKS_PER_CALL, "Profiling packet transmit.",  "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Transmit", pDrvIns->iInstance);
++    PDMDrvHlpSTAMRegisterF(pDrvIns, &pThis->StatReceive,       STAMTYPE_PROFILEADV, STAMVISIBILITY_ALWAYS, STAMUNIT_TICKS_PER_CALL, "Profiling packet receive.",   "/Drivers/" DRVHOSTBRIDGE_NAME "%d/Receive", pDrvIns->iInstance);
++#endif /* VBOX_WITH_STATISTICS */
++
++    /*
++     * Validate the config: Console passes exactly one value, the bridge name.
++     */
++    for (PCFGMLEAF pLeaf = pHlp->pfnCFGMGetFirstValue(pCfg); pLeaf; pLeaf = pHlp->pfnCFGMGetNextValue(pLeaf))
++    {
++        char szName[64];
++        int rc2 = pHlp->pfnCFGMGetValueName(pLeaf, szName, sizeof(szName));
++        if (RT_FAILURE(rc2))
++            return PDMDRV_SET_ERROR(pDrvIns, rc2, N_("Configuration error: failed to enumerate config values"));
++        if (RTStrCmp(szName, "Bridge") != 0)
++            return PDMDrvHlpVMSetError(pDrvIns, VERR_CFGM_CONFIG_UNKNOWN_VALUE, RT_SRC_POS,
++                                       N_("Configuration error: unknown value '%s' (only \"Bridge\" is supported)"), szName);
++    }
++
++    /*
++     * Check that no-one is attached to us.
++     */
++    AssertMsgReturn(PDMDrvHlpNoAttach(pDrvIns) == VERR_PDM_NO_ATTACHED_DRIVER,
++                    ("Configuration error: Not possible to attach anything to this driver!\n"),
++                    VERR_PDM_DRVINS_NO_ATTACH);
++
++    /*
++     * Query the network port interface.
++     */
++    pThis->pIAboveNet = PDMIBASE_QUERY_INTERFACE(pDrvIns->pUpBase, PDMINETWORKDOWN);
++    if (!pThis->pIAboveNet)
++        return PDMDRV_SET_ERROR(pDrvIns, VERR_PDM_MISSING_INTERFACE_ABOVE,
++                                N_("Configuration error: The above device/driver didn't export the network port interface"));
++
++    /*
++     * Read the configuration: the host bridge name (required) and the TAP name
++     * template (fixed, kernel-allocated unit so concurrent VMs never collide).
++     */
++    int rc = pHlp->pfnCFGMQueryStringAlloc(pCfg, "Bridge", &pThis->pszBridge);
++    if (rc == VERR_CFGM_VALUE_NOT_FOUND)
++        return PDMDRV_SET_ERROR(pDrvIns, rc, N_("Configuration error: the \"Bridge\" value (host bridge name) is required"));
++    if (RT_FAILURE(rc))
++        return PDMDRV_SET_ERROR(pDrvIns, rc, N_("Configuration error: failed to read \"Bridge\""));
++    rc = drvHostBridgeOwnString(pDrvIns, &pThis->pszBridge);
++    if (RT_FAILURE(rc))
++        return PDMDRV_SET_ERROR(pDrvIns, rc, N_("Configuration error: failed to own \"Bridge\""));
++    if (!drvHostBridgeIsValidIfName(pThis->pszBridge))
++        return PDMDrvHlpVMSetError(pDrvIns, VERR_INVALID_NAME, RT_SRC_POS,
++                                   N_("Configuration error: \"Bridge\" is not a valid interface name: '%s'"), pThis->pszBridge);
++
++    pThis->pszIfName = RTStrDup(DRVHOSTBRIDGE_TAP_TEMPLATE);
++    if (!pThis->pszIfName)
++        return PDMDRV_SET_ERROR(pDrvIns, VERR_NO_MEMORY, N_("Configuration error: out of memory"));
++
++    /*
++     * Create the TAP device and attach it to the bridge.
++     */
++    rc = drvHostBridgeAttach(pThis);
++    if (RT_FAILURE(rc))
++        return rc;
++
++    /*
++     * Create the transmit lock, control pipe and async I/O thread.
++     */
++    rc = RTCritSectInit(&pThis->XmitLock);
++    AssertRCReturn(rc, rc);
++
++    rc = RTPipeCreate(&pThis->hPipeRead, &pThis->hPipeWrite, 0 /*fFlags*/);
++    AssertRCReturn(rc, rc);
++
++    rc = PDMDrvHlpThreadCreate(pDrvIns, &pThis->pThread, pThis, drvHostBridgeAsyncIoThread,
++                               drvHostBridgeAsyncIoWakeup, 128 * _1K, RTTHREADTYPE_IO, DRVHOSTBRIDGE_NAME);
++    AssertRCReturn(rc, rc);
++
++    return rc;
++}
++
++
++/**
++ * The HostBridge driver registration record.
++ */
++const PDMDRVREG g_DrvHostBridge =
++{
++    /* u32Version */
++    PDM_DRVREG_VERSION,
++    /* szName */
++    DRVHOSTBRIDGE_NAME,
++    /* szRCMod */
++    "",
++    /* szR0Mod */
++    "",
++    /* pszDescription */
++    "Linux TAP + host bridge network transport driver (driverless KVM backend)",
++    /* fFlags */
++    PDM_DRVREG_FLAGS_HOST_BITS_DEFAULT,
++    /* fClass. */
++    PDM_DRVREG_CLASS_NETWORK,
++    /* cMaxInstances */
++    ~0U,
++    /* cbInstance */
++    sizeof(DRVHOSTBRIDGE),
++    /* pfnConstruct */
++    drvHostBridgeConstruct,
++    /* pfnDestruct */
++    drvHostBridgeDestruct,
++    /* pfnRelocate */
++    NULL,
++    /* pfnIOCtl */
++    NULL,
++    /* pfnPowerOn */
++    NULL,
++    /* pfnReset */
++    NULL,
++    /* pfnSuspend */
++    NULL,
++    /* pfnResume */
++    NULL,
++    /* pfnAttach */
++    NULL,
++    /* pfnDetach */
++    NULL,
++    /* pfnPowerOff */
++    NULL,
++    /* pfnSoftReset */
++    NULL,
++    /* u32VersionEnd */
++    PDM_DRVREG_VERSION
++};
+diff --git a/src/VBox/Devices/build/VBoxDD.cpp b/src/VBox/Devices/build/VBoxDD.cpp
+index 0e26e673..1a6fbce4 100644
+--- a/src/VBox/Devices/build/VBoxDD.cpp
++++ b/src/VBox/Devices/build/VBoxDD.cpp
+@@ -348,6 +348,16 @@ extern "C" DECLEXPORT(int) VBoxDriversRegister(PCPDMDRVREGCB pCallbacks, uint32_
+     rc = pCallbacks->pfnRegister(pCallbacks, &g_DrvIntNet);
+     if (RT_FAILURE(rc))
+         return rc;
++
++/*
++ * HostBridge: TAP + host bridge transport for the Bridged attachment on
++ * driverless Linux builds (no VBoxNetFlt).  Linux only.
++ */
++#ifdef RT_OS_LINUX
++    rc = pCallbacks->pfnRegister(pCallbacks, &g_DrvHostBridge);
++    if (RT_FAILURE(rc))
++        return rc;
++#endif
+     rc = pCallbacks->pfnRegister(pCallbacks, &g_DrvDedicatedNic);
+     if (RT_FAILURE(rc))
+         return rc;
+diff --git a/src/VBox/Devices/build/VBoxDD.h b/src/VBox/Devices/build/VBoxDD.h
+index a1c820ea..7a2d2b30 100644
+--- a/src/VBox/Devices/build/VBoxDD.h
++++ b/src/VBox/Devices/build/VBoxDD.h
+@@ -139,6 +139,9 @@ extern const PDMDRVREG g_DrvUDPTunnel;
+ extern const PDMDRVREG g_DrvVDE;
+ #endif
+ extern const PDMDRVREG g_DrvIntNet;
++#ifdef RT_OS_LINUX
++extern const PDMDRVREG g_DrvHostBridge;
++#endif
+ extern const PDMDRVREG g_DrvDedicatedNic;
+ extern const PDMDRVREG g_DrvNAT;
+ #ifdef VBOX_WITH_NETSHAPER
+-- 
+2.56.1
+

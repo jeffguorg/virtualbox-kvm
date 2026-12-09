@@ -1,0 +1,120 @@
+From 72f03e144019ea6d0942851e591179de389d898f Mon Sep 17 00:00:00 2001
+From: virtualbox-kvm-automation <virtualbox-kvm@localhost>
+Date: Tue, 8 Dec 2026 15:08:08 +0800
+Subject: [PATCH 9/9] UI: add missing QFile and QFileInfo includes
+
+Qt 6.12 no longer pulls <QFile> and <QFileInfo> in through other
+headers, so eight front-end sources that use these classes without
+including them fail to compile.  Add the includes explicitly; no code
+change.
+---
+ src/VBox/Frontends/VirtualBox/src/VBoxAboutDlg.cpp              | 1 +
+ .../VirtualBox/src/helpbrowser/UIHelpBrowserWidget.cpp          | 1 +
+ src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpViewer.cpp  | 1 +
+ .../Frontends/VirtualBox/src/runtime/UIBootFailureDialog.cpp    | 1 +
+ .../VirtualBox/src/settings/editors/UIStorageSettingsEditor.cpp | 2 ++
+ .../src/wizards/exportappliance/UIWizardExportAppPageExpert.cpp | 1 +
+ .../src/wizards/exportappliance/UIWizardExportAppPageVMs.cpp    | 1 +
+ .../src/wizards/importappliance/UIWizardImportAppPageSource.cpp | 1 +
+ 8 files changed, 9 insertions(+)
+
+diff --git a/src/VBox/Frontends/VirtualBox/src/VBoxAboutDlg.cpp b/src/VBox/Frontends/VirtualBox/src/VBoxAboutDlg.cpp
+index a7252975..e3730c9e 100644
+--- a/src/VBox/Frontends/VirtualBox/src/VBoxAboutDlg.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/VBoxAboutDlg.cpp
+@@ -26,6 +26,7 @@
+  */
+ 
+ /* Qt includes: */
++#include <QFile>
+ #include <QGuiApplication>
+ #include <QEvent>
+ #include <QLabel>
+diff --git a/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpBrowserWidget.cpp b/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpBrowserWidget.cpp
+index 01babf25..fbdd6bad 100644
+--- a/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpBrowserWidget.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpBrowserWidget.cpp
+@@ -29,6 +29,7 @@
+ #include <QApplication>
+ #include <QClipboard>
+ #include <QComboBox>
++#include <QFile>
+ #include <QtGlobal>
+ #include <QtHelp/QHelpContentWidget>
+ #include <QtHelp/QHelpEngine>
+diff --git a/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpViewer.cpp b/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpViewer.cpp
+index 9fd067eb..67fe0c97 100644
+--- a/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpViewer.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/helpbrowser/UIHelpViewer.cpp
+@@ -28,6 +28,7 @@
+ /* Qt includes: */
+ #include <QApplication>
+ #include <QClipboard>
++#include <QFileInfo>
+ #include <QtGlobal>
+ #include <QtHelp/QHelpEngine>
+ #include <QtHelp/QHelpContentWidget>
+diff --git a/src/VBox/Frontends/VirtualBox/src/runtime/UIBootFailureDialog.cpp b/src/VBox/Frontends/VirtualBox/src/runtime/UIBootFailureDialog.cpp
+index e0f13dcf..7ee6005a 100644
+--- a/src/VBox/Frontends/VirtualBox/src/runtime/UIBootFailureDialog.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/runtime/UIBootFailureDialog.cpp
+@@ -29,6 +29,7 @@
+ #include <QApplication>
+ #include <QAction>
+ #include <QCheckBox>
++#include <QFileInfo>
+ #include <QHeaderView>
+ #include <QLabel>
+ #include <QMenuBar>
+diff --git a/src/VBox/Frontends/VirtualBox/src/settings/editors/UIStorageSettingsEditor.cpp b/src/VBox/Frontends/VirtualBox/src/settings/editors/UIStorageSettingsEditor.cpp
+index 07a067f5..f48e6594 100644
+--- a/src/VBox/Frontends/VirtualBox/src/settings/editors/UIStorageSettingsEditor.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/settings/editors/UIStorageSettingsEditor.cpp
+@@ -34,6 +34,8 @@
+ #include <QCommonStyle>
+ #include <QDrag>
+ #include <QDragMoveEvent>
++#include <QFile>
++#include <QFileInfo>
+ #include <QGridLayout>
+ #include <QItemDelegate>
+ #include <QLabel>
+diff --git a/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageExpert.cpp b/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageExpert.cpp
+index 662e7b6a..862dab10 100644
+--- a/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageExpert.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageExpert.cpp
+@@ -29,6 +29,7 @@
+ #include <QButtonGroup>
+ #include <QCheckBox>
+ #include <QComboBox>
++#include <QFileInfo>
+ #include <QGridLayout>
+ #include <QGroupBox>
+ #include <QHeaderView>
+diff --git a/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageVMs.cpp b/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageVMs.cpp
+index 7fe438e7..d631814b 100644
+--- a/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageVMs.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/wizards/exportappliance/UIWizardExportAppPageVMs.cpp
+@@ -27,6 +27,7 @@
+ 
+ /* Qt includes: */
+ #include <QApplication>
++#include <QFileInfo>
+ #include <QVBoxLayout>
+ 
+ /* GUI includes: */
+diff --git a/src/VBox/Frontends/VirtualBox/src/wizards/importappliance/UIWizardImportAppPageSource.cpp b/src/VBox/Frontends/VirtualBox/src/wizards/importappliance/UIWizardImportAppPageSource.cpp
+index 8ea32bd5..26036ed8 100644
+--- a/src/VBox/Frontends/VirtualBox/src/wizards/importappliance/UIWizardImportAppPageSource.cpp
++++ b/src/VBox/Frontends/VirtualBox/src/wizards/importappliance/UIWizardImportAppPageSource.cpp
+@@ -27,6 +27,7 @@
+ 
+ /* Qt includes: */
+ #include <QComboBox>
++#include <QFile>
+ #include <QGridLayout>
+ #include <QLabel>
+ #include <QListWidget>
+-- 
+2.56.1
+

@@ -1,0 +1,494 @@
+From f790fd4e003cdf2a63a3857d3e2f1a4e42f0a82c Mon Sep 17 00:00:00 2001
+From: virtualbox-kvm-automation <virtualbox-kvm@localhost>
+Date: Tue, 8 Dec 2026 10:55:56 +0800
+Subject: [PATCH 4/9] HostBridge: setuid helper VBoxNetBrCtl
+
+Add the statically linked setuid-root helper used by the HostBridge driver
+for the two operations that need CAP_NET_ADMIN: creating the TAP port
+owned by the VM user and enslaving it to an existing host bridge via
+rtnetlink (no external tools).
+
+The helper is restricted to "vboxtap*" interfaces and only ever hands a
+TAP device to the calling user, so it cannot attach arbitrary host
+interfaces to a bridge.  It never creates, addresses or reconfigures
+bridges: provisioning a bridge is host-side setup.  The generic Linux
+installer marks the helper setuid like VBoxNetAdpCtl.
+---
+ src/VBox/HostDrivers/adpctl/Makefile.kmk     |  11 +
+ src/VBox/HostDrivers/adpctl/VBoxNetBrCtl.cpp | 430 +++++++++++++++++++
+ src/VBox/Installer/linux/install.sh          |   1 +
+ 3 files changed, 442 insertions(+)
+ create mode 100644 src/VBox/HostDrivers/adpctl/VBoxNetBrCtl.cpp
+
+diff --git a/src/VBox/HostDrivers/adpctl/Makefile.kmk b/src/VBox/HostDrivers/adpctl/Makefile.kmk
+index 2d44c6a1..be0330e2 100644
+--- a/src/VBox/HostDrivers/adpctl/Makefile.kmk
++++ b/src/VBox/HostDrivers/adpctl/Makefile.kmk
+@@ -40,5 +40,16 @@ else
+ endif
+ VBoxNetAdpCtl_SOURCES   = VBoxNetAdpCtl.cpp
+ 
++# Setuid helper for the HostBridge network driver: enslaves vboxtap* TAP ports
++# to an existing host bridge via rtnetlink.  Linux only, as is the driver.
++if1of ($(KBUILD_TARGET), linux)
++ PROGRAMS                += VBoxNetBrCtl
++ # Always static: a setuid helper must be self-contained.  With a dynamic
++ # VBoxRT.so dependency, the RUNPATH=$ORIGin lookup is ignored by glibc for
++ # setuid binaries (AT_SECURE), so the helper could not find its runtime.
++ VBoxNetBrCtl_TEMPLATE   = VBoxR3Static
++ VBoxNetBrCtl_SOURCES     = VBoxNetBrCtl.cpp
++endif
++
+ include $(FILE_KBUILD_SUB_FOOTER)
+ 
+diff --git a/src/VBox/HostDrivers/adpctl/VBoxNetBrCtl.cpp b/src/VBox/HostDrivers/adpctl/VBoxNetBrCtl.cpp
+new file mode 100644
+index 00000000..d2680d2d
+--- /dev/null
++++ b/src/VBox/HostDrivers/adpctl/VBoxNetBrCtl.cpp
+@@ -0,0 +1,430 @@
++/* $Id$ */
++/** @file
++ * Apps - VBoxNetBrCtl, setuid helper attaching HostBridge TAP ports to a host bridge.
++ *
++ * The HostBridge network driver (src/VBox/Devices/Network/DrvHostBridge.cpp)
++ * runs inside the unprivileged VM process and uses this helper for the two
++ * steps that need CAP_NET_ADMIN:
++ *
++ *   create <vboxtapX|vboxtap%d> <uid>   create a persistent TAP device owned by uid
++ *   attach <vboxtapX> <bridge>          enslave the TAP device to an existing bridge, up
++ *   detach <vboxtapX>                   down + release from the bridge (best effort)
++ *
++ * This program deliberately implements its networking operations directly via
++ * rtnetlink instead of exec'ing /sbin/ip: a setuid binary must not depend on
++ * external tools, environment variables or the file system layout.
++ *
++ * Security boundary:
++ *  - Only interfaces named "vboxtap*" may be created, enslaved or released, so
++ *    an unprivileged caller can only manipulate TAP devices it could create and
++ *    open itself.  It cannot use this helper to attach arbitrary host
++ *    interfaces (e.g. eth0) to a bridge for snooping.
++ *  - A TAP device is only ever handed to the calling user (uid must match).
++ *  - The bridge is never created, addressed or reconfigured; it must exist.
++ *    Attaching a TAP port to it cannot expose host traffic beyond what the
++ *    bridge forwards to that port.
++ */
++
++/*
++ * Copyright (C) 2026 guochao <local>
++ *
++ * This file is part of VirtualBox base platform packages, as
++ * available from https://www.virtualbox.org.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation, in version 3 of the
++ * License.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, see <https://www.gnu.org/licenses/>.
++ *
++ * SPDX-License-Identifier: GPL-3.0-only
++ */
++
++
++/*********************************************************************************************************************************
++*   Header Files                                                                                                                 *
++*********************************************************************************************************************************/
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <unistd.h>
++
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/types.h>
++#include <fcntl.h>
++
++#include <iprt/errcore.h>
++#include <iprt/initterm.h>
++#include <iprt/message.h>
++
++/* linux/if.h instead of glibc's <net/if.h>: the latter clashes with the
++ * kernel uapi headers we need (linux/if_tun.h pulls linux/if.h). */
++#include <linux/if.h>
++#include <linux/if_tun.h>
++#include <linux/netlink.h>
++#include <linux/rtnetlink.h>
++
++
++/*********************************************************************************************************************************
++*   Defined Constants And Macros                                                                                                 *
++*********************************************************************************************************************************/
++/** Only interfaces with this name prefix may be (de)slaved by this helper. */
++#define VBOXNETBRCTL_TAP_PREFIX     "vboxtap"
++
++/** Max octets of netlink attribute payload we build. */
++#define VBOXNETBRCTL_BUFSZ          512
++
++
++/*********************************************************************************************************************************
++*   Internal Functions                                                                                                           *
++*********************************************************************************************************************************/
++static int usage(void)
++{
++    fprintf(stderr, "Usage: VBoxNetBrCtl attach <vboxtapX> <bridge>\n");
++    fprintf(stderr, "     | VBoxNetBrCtl detach <vboxtapX>\n");
++    fprintf(stderr, "     | VBoxNetBrCtl create <vboxtapX|vboxtap%%d> <uid>\n");
++    return EXIT_FAILURE;
++}
++
++
++static bool isValidIfName(const char *pszName, bool fAllowTemplate)
++{
++    size_t cch = strlen(pszName);
++    if (cch == 0 || cch >= IFNAMSIZ)
++        return false;
++    /* A "%d" unit template is accepted for create: the kernel substitutes the
++       first free index and tapCreate() reports the concrete name. */
++    if (fAllowTemplate && cch > 2 && pszName[cch - 2] == '%' && pszName[cch - 1] == 'd')
++        cch -= 2;
++    for (size_t i = 0; i < cch; i++)
++    {
++        char const ch = pszName[i];
++        if (   !(ch >= 'a' && ch <= 'z')
++            && !(ch >= 'A' && ch <= 'Z')
++            && !(ch >= '0' && ch <= '9')
++            && ch != '.'
++            && ch != '_'
++            && ch != ':'
++            && ch != '-')
++            return false;
++    }
++    return true;
++}
++
++
++static int nlOpen(void)
++{
++    int const fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
++    if (fd < 0)
++    {
++        fprintf(stderr, "VBoxNetBrCtl: socket(AF_NETLINK): %s\n", strerror(errno));
++        return -1;
++    }
++
++    struct sockaddr_nl sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.nl_family = AF_NETLINK;
++    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
++    {
++        fprintf(stderr, "VBoxNetBrCtl: bind(netlink): %s\n", strerror(errno));
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++
++/** Send a request and wait for the ACK, returning 0 or -errno. */
++static int nlTalk(int fd, struct nlmsghdr *pNlh)
++{
++    struct sockaddr_nl saKernel;
++    memset(&saKernel, 0, sizeof(saKernel));
++    saKernel.nl_family = AF_NETLINK;
++
++    if (sendto(fd, pNlh, pNlh->nlmsg_len, 0, (struct sockaddr *)&saKernel, sizeof(saKernel)) < 0)
++        return -errno;
++
++    char achBuf[VBOXNETBRCTL_BUFSZ];
++    for (;;)
++    {
++        ssize_t cbRecv = recv(fd, achBuf, sizeof(achBuf), 0);
++        if (cbRecv < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            return -errno;
++        }
++
++        for (struct nlmsghdr *pHdr = (struct nlmsghdr *)achBuf; NLMSG_OK(pHdr, cbRecv);
++             pHdr = NLMSG_NEXT(pHdr, cbRecv))
++        {
++            if (pHdr->nlmsg_type == NLMSG_ERROR)
++            {
++                struct nlmsgerr const *pErr = (struct nlmsgerr *)NLMSG_DATA(pHdr);
++                return pErr->error; /* 0 == ACK */
++            }
++        }
++    }
++}
++
++
++static int nlAddAttr(struct nlmsghdr *pNlh, size_t cbBuf, int iType, const void *pv, size_t cb)
++{
++    size_t const cbAttr = RTA_LENGTH(cb);
++    if (NLMSG_ALIGN(pNlh->nlmsg_len) + RTA_ALIGN(cbAttr) > cbBuf)
++        return -EMSGSIZE;
++
++    struct rtattr *pAttr = (struct rtattr *)((char *)pNlh + NLMSG_ALIGN(pNlh->nlmsg_len));
++    pAttr->rta_type = iType;
++    pAttr->rta_len  = (unsigned short)cbAttr;
++    memcpy(RTA_DATA(pAttr), pv, cb);
++    pNlh->nlmsg_len = (unsigned)(NLMSG_ALIGN(pNlh->nlmsg_len) + RTA_ALIGN(cbAttr));
++    return 0;
++}
++
++
++/** if_nametoindex() equivalent via SIOCGIFINDEX (glibc's if_nametoindex
++ * lives in <net/if.h>, which we cannot include alongside the kernel uapi
++ * headers). Returns 0 if the name is unknown. */
++static unsigned ifIndexGet(const char *pszIfName)
++{
++    int const fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0)
++        return 0;
++
++    struct ifreq IfReq;
++    memset(&IfReq, 0, sizeof(IfReq));
++    snprintf(IfReq.ifr_name, sizeof(IfReq.ifr_name), "%s", pszIfName);
++    unsigned const uIdx = ioctl(fd, SIOCGIFINDEX, &IfReq) == 0 ? (unsigned)IfReq.ifr_ifindex : 0;
++    close(fd);
++    return uIdx;
++}
++
++
++/** Creates a persistent TAP interface owned by the given uid.  On success
++ *  the buffer receives the concrete interface name: the kernel substitutes
++ *  the unit number for a "%d" template in the requested name. */
++static int tapCreate(char *pszIfName, size_t cbIfName, uid_t uidOwner)
++{
++    int fd = open("/dev/net/tun", O_RDWR);
++    if (fd < 0)
++        return -errno;
++
++    struct ifreq IfReq;
++    memset(&IfReq, 0, sizeof(IfReq));
++    IfReq.ifr_flags = IFF_TAP | IFF_NO_PI;
++    snprintf(IfReq.ifr_name, sizeof(IfReq.ifr_name), "%s", pszIfName);
++
++    int rc;
++    if (ioctl(fd, TUNSETIFF, &IfReq) < 0)
++        rc = -errno;
++    else
++    {
++        snprintf(pszIfName, cbIfName, "%s", IfReq.ifr_name);
++        if (ioctl(fd, TUNSETPERSIST, 1) < 0)
++            rc = -errno;
++        else if (ioctl(fd, TUNSETOWNER, uidOwner) < 0)
++            rc = -errno;
++        else
++            rc = 0;
++    }
++    close(fd);
++    return rc;
++}
++
++
++static int linkSetMaster(int fdNetlink, const char *pszIfName, unsigned uMasterIdx)
++{
++    int const iIfIdx = (int)ifIndexGet(pszIfName);
++    if (iIfIdx <= 0)
++        return -ENODEV;
++
++    struct
++    {
++        struct nlmsghdr     Nlh;
++        struct ifinfomsg    IfInfo;
++        char                achAttr[VBOXNETBRCTL_BUFSZ];
++    } Req;
++    memset(&Req, 0, sizeof(Req));
++    Req.Nlh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
++    Req.Nlh.nlmsg_type  = RTM_NEWLINK;
++    Req.Nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
++    Req.IfInfo.ifi_family = AF_UNSPEC;
++    Req.IfInfo.ifi_index  = iIfIdx;
++
++    int rc = nlAddAttr(&Req.Nlh, sizeof(Req), IFLA_MASTER, &uMasterIdx, sizeof(uMasterIdx));
++    if (rc == 0)
++        rc = nlTalk(fdNetlink, &Req.Nlh);
++    return rc;
++}
++
++
++static int linkSetUpDown(int fdNetlink, const char *pszIfName, bool fUp)
++{
++    int const iIfIdx = (int)ifIndexGet(pszIfName);
++    if (iIfIdx <= 0)
++        return -ENODEV;
++
++    struct
++    {
++        struct nlmsghdr     Nlh;
++        struct ifinfomsg    IfInfo;
++    } Req;
++    memset(&Req, 0, sizeof(Req));
++    Req.Nlh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
++    Req.Nlh.nlmsg_type  = RTM_NEWLINK;
++    Req.Nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
++    Req.IfInfo.ifi_family = AF_UNSPEC;
++    Req.IfInfo.ifi_index  = iIfIdx;
++    Req.IfInfo.ifi_change = IFF_UP;
++    Req.IfInfo.ifi_flags  = fUp ? IFF_UP : 0;
++
++    return nlTalk(fdNetlink, &Req.Nlh);
++}
++
++
++int main(int argc, char **argv)
++{
++    int rc = RTR3InitExe(argc, &argv, 0 /*fFlags*/);
++    if (RT_FAILURE(rc))
++        return RTMsgInitFailure(rc);
++
++    if (geteuid() != 0)
++    {
++        fprintf(stderr, "VBoxNetBrCtl: must be installed setuid root (chmod 4511)\n");
++        return EXIT_FAILURE;
++    }
++
++    if (argc != 3 && argc != 4)
++        return usage();
++
++    const char * const pszAction = argv[1];
++    const char * const pszIfName = argv[2];
++
++    if (strncmp(pszIfName, VBOXNETBRCTL_TAP_PREFIX, sizeof(VBOXNETBRCTL_TAP_PREFIX) - 1) != 0)
++    {
++        fprintf(stderr, "VBoxNetBrCtl: interface '%s' does not have the required '" VBOXNETBRCTL_TAP_PREFIX "' prefix\n",
++                pszIfName);
++        return EXIT_FAILURE;
++    }
++
++    bool fAttach;
++    bool fCreate = false;
++    uid_t uidOwner = 0;
++    if (strcmp(pszAction, "attach") == 0)
++    {
++        if (argc != 4)
++            return usage();
++        if (!isValidIfName(argv[3], false))
++        {
++            fprintf(stderr, "VBoxNetBrCtl: invalid bridge name '%s'\n", argv[3]);
++            return EXIT_FAILURE;
++        }
++        fAttach = true;
++    }
++    else if (strcmp(pszAction, "detach") == 0)
++    {
++        if (argc != 3)
++            return usage();
++        fAttach = false;
++    }
++    else if (strcmp(pszAction, "create") == 0)
++    {
++        if (argc != 4)
++            return usage();
++        char *pszEnd = NULL;
++        unsigned long const ulUid = strtoul(argv[3], &pszEnd, 10);
++        if (pszEnd == argv[3] || *pszEnd != '\0' || ulUid > 0xffffffffU)
++        {
++            fprintf(stderr, "VBoxNetBrCtl: invalid uid '%s'\n", argv[3]);
++            return EXIT_FAILURE;
++        }
++        /* The TAP may only be handed to the calling user. */
++        if ((uid_t)ulUid != getuid())
++        {
++            fprintf(stderr, "VBoxNetBrCtl: uid '%s' does not match the calling user\n", argv[3]);
++            return EXIT_FAILURE;
++        }
++        uidOwner = (uid_t)ulUid;
++        fCreate = true;
++        fAttach = false;
++    }
++    else
++        return usage();
++
++    if (!isValidIfName(pszIfName, fCreate))
++    {
++        fprintf(stderr, "VBoxNetBrCtl: invalid interface name '%s'\n", pszIfName);
++        return EXIT_FAILURE;
++    }
++
++    if (fCreate)
++    {
++        char szActual[IFNAMSIZ];
++        snprintf(szActual, sizeof(szActual), "%s", pszIfName);
++        rc = tapCreate(szActual, sizeof(szActual), uidOwner);
++        if (rc != 0)
++        {
++            fprintf(stderr, "VBoxNetBrCtl: failed to create '%s': %s\n", pszIfName, strerror(-rc));
++            return EXIT_FAILURE;
++        }
++        /* Report the concrete name on stdout: for a "%d" template this is the
++           kernel-allocated name the caller must attach to. */
++        printf("%s\n", szActual);
++        return EXIT_SUCCESS;
++    }
++
++    int const fdNetlink = nlOpen();
++    if (fdNetlink < 0)
++        return EXIT_FAILURE;
++
++    if (fAttach)
++    {
++        unsigned const uBridgeIdx = ifIndexGet(argv[3]);
++        if (uBridgeIdx == 0)
++        {
++            fprintf(stderr, "VBoxNetBrCtl: bridge '%s' does not exist\n", argv[3]);
++            close(fdNetlink);
++            return EXIT_FAILURE;
++        }
++
++        rc = linkSetMaster(fdNetlink, pszIfName, uBridgeIdx);
++        if (rc != 0)
++        {
++            fprintf(stderr, "VBoxNetBrCtl: failed to enslave '%s' to '%s': %s\n",
++                    pszIfName, argv[3], strerror(-rc));
++            close(fdNetlink);
++            return EXIT_FAILURE;
++        }
++
++        rc = linkSetUpDown(fdNetlink, pszIfName, true /*fUp*/);
++        if (rc != 0)
++        {
++            fprintf(stderr, "VBoxNetBrCtl: failed to bring '%s' up: %s\n", pszIfName, strerror(-rc));
++            close(fdNetlink);
++            return EXIT_FAILURE;
++        }
++    }
++    else
++    {
++        /* Best effort: down + deslave. Errors are not fatal, the caller only
++           uses this for cleanup before the TAP fd is closed. */
++        rc  = linkSetUpDown(fdNetlink, pszIfName, false /*fUp*/);
++        rc |= linkSetMaster(fdNetlink, pszIfName, 0 /* detach */);
++        if (rc != 0)
++            fprintf(stderr, "VBoxNetBrCtl: warning: failed to fully detach '%s': %s\n",
++                    pszIfName, strerror(-rc));
++    }
++
++    close(fdNetlink);
++    return EXIT_SUCCESS;
++}
+diff --git a/src/VBox/Installer/linux/install.sh b/src/VBox/Installer/linux/install.sh
+index e9ca4f04..50ee4bc2 100755
+--- a/src/VBox/Installer/linux/install.sh
++++ b/src/VBox/Installer/linux/install.sh
+@@ -310,6 +310,7 @@ if [ "$ACTION" = "install" ]; then
+ 
+     # This binaries need to be suid root in any case, even if not hardened
+     test -e $INSTALLATION_DIR/VBoxNetAdpCtl && chmod 4511 $INSTALLATION_DIR/VBoxNetAdpCtl
++    test -e $INSTALLATION_DIR/VBoxNetBrCtl && chmod 4511 $INSTALLATION_DIR/VBoxNetBrCtl
+     test -e $INSTALLATION_DIR/VBoxVolInfo && chmod 4511 $INSTALLATION_DIR/VBoxVolInfo
+ 
+     # Make sure the .autoreg file exists and has the current date so that
+-- 
+2.56.1
+
