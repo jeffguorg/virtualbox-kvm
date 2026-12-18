@@ -1,0 +1,91 @@
+#!/usr/bin/make -f
+# Debian packaging of VirtualBox with the KVM backend and host-bridge
+# networking.
+#
+# The source tree is prepared before dpkg-buildpackage runs (see
+# build-package.sh): the upstream archive is unpacked, the canonical patch
+# series is applied, and this debian/ directory replaces the upstream one,
+# which packages a different, split layout.
+#
+# Upstream is built by ./configure and kmk (kBuild), not by autoconf or
+# CMake, so the dh_auto_* steps are replaced by the same configure flags and
+# file layout as the Arch package (packaging/arch/PKGBUILD).
+
+# Single binary package; the name is taken from debian/control.
+pkg := $(shell dh_listpackages)
+pkgdir := $(CURDIR)/debian/$(pkg)
+vboxdir := $(pkgdir)/usr/lib/virtualbox
+bindir := $(CURDIR)/out/linux.amd64/release/bin
+
+# kmk is not driven by dh_auto_build, so DEB_BUILD_OPTIONS=parallel=N has to
+# be handed to it explicitly.
+parallel := $(shell printf '%s\n' "$(DEB_BUILD_OPTIONS)" | tr ' ' '\n' | sed -n 's/^parallel=\([0-9][0-9]*\)$$/\1/p')
+kmk_jobs := $(if $(parallel),-j$(parallel))
+
+%:
+	dh $@
+
+# The build tree is disposable and owned by the caller; there is nothing to
+# clean through an upstream build system.
+override_dh_auto_clean:
+
+override_dh_auto_configure:
+	./configure \
+	    --with-kvm \
+	    --disable-kmods \
+	    --disable-docs \
+	    --disable-hardening \
+	    --disable-java \
+	    --disable-sdl \
+	    --disable-python
+
+# env.sh exports the kBuild variables and tool paths; it has to be sourced in
+# the same shell that runs kmk.
+override_dh_auto_build:
+	. ./env.sh && kmk $(kmk_jobs)
+
+# The testcases are compiled by kmk. Running them needs the KVM device and is
+# covered by the repository's headless smoke tests, not by a package build.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	# Same file layout as the Arch package: one tree under /usr/lib/virtualbox.
+	install -dm755 $(vboxdir)
+	cp -a $(bindir)/. $(vboxdir)/
+
+	# Build-time, test and SDK artifacts are not shipped.
+	rm -rf $(vboxdir)/testcase $(vboxdir)/sdk $(vboxdir)/src
+	rm -f $(vboxdir)/*.debug
+	rm -f $(vboxdir)/bldRTLdrCheckImports $(vboxdir)/NemRawBench-1
+
+	# GUI: desktop entries and icons (generated into bin/ by the build).
+	install -Dm644 $(bindir)/virtualbox.desktop \
+	    $(pkgdir)/usr/share/applications/virtualbox.desktop
+	install -Dm644 $(bindir)/virtualboxvm.desktop \
+	    $(pkgdir)/usr/share/applications/virtualboxvm.desktop
+	set -e; for icon in $(bindir)/icons/*/virtualbox.png; do \
+	    [ -f "$$icon" ] || continue; \
+	    install -Dm644 "$$icon" \
+	        "$(pkgdir)/usr/share/icons/hicolor/$$(basename "$$(dirname "$$icon")")/apps/virtualbox.png"; \
+	done
+
+	# License texts. debian/copyright is installed by dh_installdocs.
+	install -dm755 $(pkgdir)/usr/share/doc/$(pkg)
+	install -m644 COPYING COPYING.CDDL $(pkgdir)/usr/share/doc/$(pkg)/
+
+override_dh_fixperms:
+	dh_fixperms
+	# The bridge helper must be setuid root: it is statically linked and only
+	# manipulates vboxtap* interfaces (it never creates or reconfigures
+	# bridges). dh_fixperms drops setuid bits, so restore the mode afterwards.
+	chmod 4755 $(vboxdir)/VBoxNetBrCtl
+
+# The debug symbols dh_strip splits off stay uncompressed: dwz 0.15 in trixie
+# rejects the DWARF 5 information GCC emits for several binaries ("loclistptr
+# attribute, yet no .debug_loc section") and aborts the build.
+override_dh_dwz:
+
+# VirtualBox ships its libraries in /usr/lib/virtualbox, which is not on the
+# library search path, so dpkg-shlibdeps has to be told about it.
+override_dh_shlibdeps:
+	dh_shlibdeps -l$(vboxdir)

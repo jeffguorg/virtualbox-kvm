@@ -1,0 +1,84 @@
+Source: virtualbox-kvm-jeffguorg-patched
+Section: utils
+Priority: optional
+Maintainer: jeffguorg <jeffguorg@gmail.com>
+Standards-Version: 4.7.2
+Homepage: https://github.com/jeffguorg/virtualbox-kvm
+Rules-Requires-Root: binary-targets
+# git and bzip2 are only used before dpkg-buildpackage starts, to apply the
+# canonical patch series to the unpacked upstream archive and to unpack the
+# .tar.bz2 archive itself (see build.sh). bzip2 is not Essential, so it is
+# listed instead of relying on the dependencies of dpkg-dev. fakeroot lets an
+# unprivileged user build the package: dpkg-buildpackage picks it up by itself.
+# bison and flex decide whether the VBoxDTrace extension pack regenerates
+# its parser (VBOX_HAVE_BISON/FLEX), as it does in the Arch build
+# environment. xmllint (libxml2-utils) validates the Main XIDL.
+Build-Depends: debhelper-compat (= 13),
+ dpkg-dev,
+ fakeroot,
+ g++,
+ libc6-dev,
+ make,
+ pkg-config,
+ git,
+ bzip2,
+ nasm,
+ acpica-tools,
+ xsltproc,
+ python3,
+ bison,
+ flex,
+ libxml2-utils,
+ glslang-tools,
+ liblzf-dev,
+ libxml2-dev,
+ zlib1g-dev,
+ libssl-dev,
+ libcurl4-openssl-dev,
+ libvpx-dev,
+ libogg-dev,
+ libvorbis-dev,
+ libjpeg62-turbo-dev,
+ liblzma-dev,
+ libpng-dev,
+ libx11-dev,
+ libxcursor-dev,
+ libxinerama-dev,
+ libxrandr-dev,
+ libxmu-dev,
+ libxt-dev,
+ libgl1-mesa-dev,
+ libglu1-mesa-dev,
+ qt6-base-dev,
+ qt6-tools-dev,
+ qt6-tools-dev-tools,
+ qt6-l10n-tools,
+ qt6-scxml-dev,
+ qt6-wayland-dev,
+ libpulse-dev,
+ libasound2-dev,
+ libdevmapper-dev,
+ libcap-dev,
+ libpam0g-dev
+
+Package: virtualbox-kvm-jeffguorg-patched
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+# The audio backends load libasound / libpulse at run time, so they do not
+# appear in the shared library dependencies.
+Recommends: libasound2t64 | libasound2, libpulse0
+Provides: virtualbox
+# Same installation paths as the distribution packages.
+Breaks: virtualbox, virtualbox-qt
+Replaces: virtualbox, virtualbox-qt
+Description: VirtualBox with KVM backend and bridged networking over Linux host bridges
+ VirtualBox is a PC virtualization product for x86 hardware with a Qt
+ graphical front end, a headless front end and a command line tool.
+ .
+ This build is driverless: instead of the VirtualBox kernel modules it uses
+ Linux KVM (/dev/kvm) as the hypervisor, and it attaches "Bridged Adapter"
+ VMs to existing Linux host bridges through a setuid helper (VBoxNetBrCtl).
+ Users need access to /dev/kvm, usually through the kvm group.
+ .
+ Everything is installed in /usr/lib/virtualbox, with VirtualBox,
+ VirtualBoxVM, VBoxManage and VBoxHeadless entry points in /usr/bin.

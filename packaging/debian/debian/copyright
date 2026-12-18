@@ -1,0 +1,37 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: virtualbox-kvm
+Source: https://github.com/jeffguorg/virtualbox-kvm
+ The upstream source archive is the official VirtualBox base platform
+ release named in packaging/arch/PKGBUILD, with the KVM backend and
+ host-bridge networking patch series from this repository applied.
+ .
+ This package is not affiliated with Oracle. VirtualBox is a trademark
+ owned by Oracle.
+
+Files: *
+Copyright: 2004-2026 Oracle and/or its affiliates
+           Cyberus Technology GmbH <service@cyberus-technology.de>
+           2026 guochao <jeffguorg@gmail.com>
+License: GPL-3
+Comment: Most files carry SPDX-License-Identifier: GPL-3.0-only; a few
+ are marked GPL-3.0-or-later. Header files marked as dual-licensed in their
+ own header may also be used under CDDL-1.0, see COPYING.CDDL in the
+ installed package documentation. The third-party licenses of bundled
+ components are listed in the source tree (THIRD_PARTY_LICENSES.txt and
+ doc/manual/en_US/dita/topics/licensing).
+
+License: GPL-3
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 3 of the License.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ You should have received a copy of the GNU General Public License
+ along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ .
+ The complete text of the GNU General Public License version 3 is available
+ in /usr/share/common-licenses/GPL-3.

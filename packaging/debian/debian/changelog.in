@@ -1,0 +1,6 @@
+@PACKAGE@ (@VERSION@) UNRELEASED; urgency=medium
+
+  * Package build of VirtualBox @VBOX_VERSION@ with the KVM backend and
+    host-bridge networking patch series selected by packaging/arch/PKGBUILD.
+
+ -- @MAINTAINER@  @DATE@

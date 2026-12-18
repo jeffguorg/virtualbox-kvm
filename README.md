@@ -81,6 +81,26 @@ Maintaining / following upstream updates:
 
 ![Enabling KVM backend for VirtualBox in NixOS](vbox-kvm-nixos.gif)
 
+### Debian trixie package (this fork)
+
+`packaging/debian/build.sh` builds the same package as one all-in-one `.deb`
+on Debian trixie (amd64), on the host or in a container or chroot of that
+release, once the build dependencies from `packaging/debian/debian/control`
+are installed:
+
+```shell
+sudo apt build-dep packaging/debian
+cd packaging/debian
+./build.sh             # .deb files land in out/ (debug symbols in a -dbgsym package)
+```
+
+As with `makepkg`, the version, the source archive checksum and the patch
+series are read from `packaging/arch/PKGBUILD`, and the archive is expected
+next to it; pass another path as the argument. Root is not needed, and
+nothing depends on a particular container tool or package mirror. The
+`work/` directory keeps the patched source tree, so repeated builds are
+incremental; `./build.sh --clean` starts over.
+
 ### Other distribution packages
 
 For other distributions, use the manual build instructions below or check the

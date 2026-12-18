@@ -1,0 +1,4 @@
+usr/lib/virtualbox/VirtualBox usr/bin/VirtualBox
+usr/lib/virtualbox/VirtualBoxVM usr/bin/VirtualBoxVM
+usr/lib/virtualbox/VBoxManage usr/bin/VBoxManage
+usr/lib/virtualbox/VBoxHeadless usr/bin/VBoxHeadless
